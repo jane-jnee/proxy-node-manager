@@ -12,7 +12,7 @@ cat > "$temp/manager.sh" <<'PNM_EMBEDDED_V3_END' || exit 1
 # Customized from dabadabader/install: advertising removed; independent nodes.
 # Run on your own Linux server. Sourcing this file performs no installation.
 
-MANAGER_VERSION='3.0.3'
+MANAGER_VERSION='3.0.4'
 WORK_DIR="${PROXY_WORK_DIR:-/etc/sing-box}"
 CONFIG_FILE="${WORK_DIR}/config.json"
 STATE_DIR="${WORK_DIR}/node-manager"
@@ -302,10 +302,135 @@ make_hy2_inbound() {
          tls:{enabled:true,server_name:$server,certificate_path:($dir+"/cert.pem"),key_path:($dir+"/key.pem")}}'
 }
 
-# Input: name prefix, server, SNI, first port, then protocol/limit pairs.
+# Send only a validated public literal to Country.is. Never send a DNS name,
+# subscription, UUID or credentials, and never contact a user-supplied endpoint.
+geo_public_ip() {
+    local ip=$1 a b c d
+    if _links_valid_ipv4 "$ip"; then
+        IFS=. read -r a b c d <<<"$ip"
+        ((a > 0 && a < 224 && a != 10 && a != 127 &&
+          !(a == 100 && b >= 64 && b <= 127) && !(a == 169 && b == 254) &&
+          !(a == 172 && b >= 16 && b <= 31) && !(a == 192 && b == 168) &&
+          !(a == 192 && b == 0 && (c == 0 || c == 2)) &&
+          !(a == 192 && b == 88 && c == 99) && !(a == 198 && (b == 18 || b == 19)) &&
+          !(a == 198 && b == 51 && c == 100) && !(a == 203 && b == 0 && c == 113)))
+    else
+        _links_valid_ipv6 "$ip" && [[ $ip =~ ^[23][a-fA-F0-9]{3}: &&
+            ! ${ip,,} =~ ^(2001:0?db8:|3fff:0{0,3}[0-9a-f]?:) ]]
+    fi
+}
+
+# Use the address confirmed for this node. A domain may resolve to a CDN;
+# use this server's detected egress IP in that case, without disclosing the domain.
+geo_target() {
+    local host fallback=${2:-}
+    host=$(_links_server "$1") || return 1
+    if ! _links_valid_ipv4 "$host" && [[ $host != *:* ]]; then
+        [[ -n "$fallback" ]] || return 1
+        host=$fallback
+        warn "使用本机公网出口 IP $host 识别域名节点。"
+    fi
+    geo_public_ip "$host" || return 1
+    printf '%s\n' "$host"
+}
+
+geo_country() (
+    set -o pipefail
+    local ip=$1
+    geo_public_ip "$ip" || return 1
+    # Region names are local (zh-CN). Only a known two-letter code can become
+    # a label. jq constructs the flag directly, even with LC_ALL=C.
+    curl -q -gfsS --proto '=https' --connect-timeout 2 --max-time 4 --max-filesize 4096 \
+        "https://api.country.is/$ip" 2>/dev/null |
+    jq -ers --arg ip "$ip" '
+        def regions: {
+          "AD":"安道尔", "AE":"阿拉伯联合酋长国", "AF":"阿富汗", "AG":"安提瓜和巴布达", "AI":"安圭拉",
+          "AL":"阿尔巴尼亚", "AM":"亚美尼亚", "AO":"安哥拉", "AQ":"南极洲", "AR":"阿根廷",
+          "AS":"美属萨摩亚", "AT":"奥地利", "AU":"澳大利亚", "AW":"阿鲁巴", "AX":"奥兰群岛",
+          "AZ":"阿塞拜疆", "BA":"波斯尼亚和黑塞哥维那", "BB":"巴巴多斯", "BD":"孟加拉国", "BE":"比利时",
+          "BF":"布基纳法索", "BG":"保加利亚", "BH":"巴林", "BI":"布隆迪", "BJ":"贝宁",
+          "BL":"圣巴泰勒米", "BM":"百慕大", "BN":"文莱", "BO":"玻利维亚", "BQ":"荷属加勒比区",
+          "BR":"巴西", "BS":"巴哈马", "BT":"不丹", "BV":"布韦岛", "BW":"博茨瓦纳",
+          "BY":"白俄罗斯", "BZ":"伯利兹", "CA":"加拿大", "CC":"科科斯（基林）群岛", "CD":"刚果（金）",
+          "CF":"中非共和国", "CG":"刚果（布）", "CH":"瑞士", "CI":"科特迪瓦", "CK":"库克群岛",
+          "CL":"智利", "CM":"喀麦隆", "CN":"中国", "CO":"哥伦比亚", "CR":"哥斯达黎加",
+          "CU":"古巴", "CV":"佛得角", "CW":"库拉索", "CX":"圣诞岛", "CY":"塞浦路斯",
+          "CZ":"捷克", "DE":"德国", "DJ":"吉布提", "DK":"丹麦", "DM":"多米尼克",
+          "DO":"多米尼加共和国", "DZ":"阿尔及利亚", "EC":"厄瓜多尔", "EE":"爱沙尼亚", "EG":"埃及",
+          "EH":"西撒哈拉", "ER":"厄立特里亚", "ES":"西班牙", "ET":"埃塞俄比亚", "FI":"芬兰",
+          "FJ":"斐济", "FK":"福克兰群岛（马尔维纳斯群岛）", "FM":"密克罗尼西亚", "FO":"法罗群岛", "FR":"法国",
+          "GA":"加蓬", "GB":"英国", "GD":"格林纳达", "GE":"格鲁吉亚", "GF":"法属圭亚那",
+          "GG":"根西岛", "GH":"加纳", "GI":"直布罗陀", "GL":"格陵兰", "GM":"冈比亚",
+          "GN":"几内亚", "GP":"瓜德罗普", "GQ":"赤道几内亚", "GR":"希腊", "GS":"南乔治亚和南桑威奇群岛",
+          "GT":"危地马拉", "GU":"关岛", "GW":"几内亚比绍", "GY":"圭亚那", "HK":"香港",
+          "HM":"赫德岛和麦克唐纳群岛", "HN":"洪都拉斯", "HR":"克罗地亚", "HT":"海地", "HU":"匈牙利",
+          "ID":"印度尼西亚", "IE":"爱尔兰", "IL":"以色列", "IM":"马恩岛", "IN":"印度",
+          "IO":"英属印度洋领地", "IQ":"伊拉克", "IR":"伊朗", "IS":"冰岛", "IT":"意大利",
+          "JE":"泽西岛", "JM":"牙买加", "JO":"约旦", "JP":"日本", "KE":"肯尼亚",
+          "KG":"吉尔吉斯斯坦", "KH":"柬埔寨", "KI":"基里巴斯", "KM":"科摩罗", "KN":"圣基茨和尼维斯",
+          "KP":"朝鲜", "KR":"韩国", "KW":"科威特", "KY":"开曼群岛", "KZ":"哈萨克斯坦",
+          "LA":"老挝", "LB":"黎巴嫩", "LC":"圣卢西亚", "LI":"列支敦士登", "LK":"斯里兰卡",
+          "LR":"利比里亚", "LS":"莱索托", "LT":"立陶宛", "LU":"卢森堡", "LV":"拉脱维亚",
+          "LY":"利比亚", "MA":"摩洛哥", "MC":"摩纳哥", "MD":"摩尔多瓦", "ME":"黑山",
+          "MF":"法属圣马丁", "MG":"马达加斯加", "MH":"马绍尔群岛", "MK":"北马其顿", "ML":"马里",
+          "MM":"缅甸", "MN":"蒙古", "MO":"澳门", "MP":"北马里亚纳群岛", "MQ":"马提尼克",
+          "MR":"毛里塔尼亚", "MS":"蒙特塞拉特", "MT":"马耳他", "MU":"毛里求斯", "MV":"马尔代夫",
+          "MW":"马拉维", "MX":"墨西哥", "MY":"马来西亚", "MZ":"莫桑比克", "NA":"纳米比亚",
+          "NC":"新喀里多尼亚", "NE":"尼日尔", "NF":"诺福克岛", "NG":"尼日利亚", "NI":"尼加拉瓜",
+          "NL":"荷兰", "NO":"挪威", "NP":"尼泊尔", "NR":"瑙鲁", "NU":"纽埃",
+          "NZ":"新西兰", "OM":"阿曼", "PA":"巴拿马", "PE":"秘鲁", "PF":"法属波利尼西亚",
+          "PG":"巴布亚新几内亚", "PH":"菲律宾", "PK":"巴基斯坦", "PL":"波兰", "PM":"圣皮埃尔和密克隆群岛",
+          "PN":"皮特凯恩群岛", "PR":"波多黎各", "PS":"巴勒斯坦", "PT":"葡萄牙", "PW":"帕劳",
+          "PY":"巴拉圭", "QA":"卡塔尔", "RE":"留尼汪", "RO":"罗马尼亚", "RS":"塞尔维亚",
+          "RU":"俄罗斯", "RW":"卢旺达", "SA":"沙特阿拉伯", "SB":"所罗门群岛", "SC":"塞舌尔",
+          "SD":"苏丹", "SE":"瑞典", "SG":"新加坡", "SH":"圣赫勒拿", "SI":"斯洛文尼亚",
+          "SJ":"斯瓦尔巴和扬马延", "SK":"斯洛伐克", "SL":"塞拉利昂", "SM":"圣马力诺", "SN":"塞内加尔",
+          "SO":"索马里", "SR":"苏里南", "SS":"南苏丹", "ST":"圣多美和普林西比", "SV":"萨尔瓦多",
+          "SX":"荷属圣马丁", "SY":"叙利亚", "SZ":"斯威士兰", "TC":"特克斯和凯科斯群岛", "TD":"乍得",
+          "TF":"法属南部领地", "TG":"多哥", "TH":"泰国", "TJ":"塔吉克斯坦", "TK":"托克劳",
+          "TL":"东帝汶", "TM":"土库曼斯坦", "TN":"突尼斯", "TO":"汤加", "TR":"土耳其",
+          "TT":"特立尼达和多巴哥", "TV":"图瓦卢", "TW":"台湾", "TZ":"坦桑尼亚", "UA":"乌克兰",
+          "UG":"乌干达", "UM":"美国本土外小岛屿", "US":"美国", "UY":"乌拉圭", "UZ":"乌兹别克斯坦",
+          "VA":"梵蒂冈", "VC":"圣文森特和格林纳丁斯", "VE":"委内瑞拉", "VG":"英属维尔京群岛", "VI":"美属维尔京群岛",
+          "VN":"越南", "VU":"瓦努阿图", "WF":"瓦利斯和富图纳", "WS":"萨摩亚", "XK":"科索沃",
+          "YE":"也门", "YT":"马约特", "ZA":"南非", "ZM":"赞比亚", "ZW":"津巴布韦"
+        };
+        select(length == 1) | .[0] | select(type == "object") |
+        select((.ip | ascii_downcase) == ($ip | ascii_downcase)) |
+        .country | strings | select(test("^[A-Za-z]{2}$")) | ascii_upcase as $cc |
+        regions[$cc] | strings | . as $name |
+        ($cc | explode | map(. + 127397) | implode) + " " + $name
+    ' 2>/dev/null
+)
+
+node_protocol_name() {
+    case "$1" in
+        vless) printf 'VLESS' ;;
+        vmess) printf 'VMess' ;;
+        shadowsocks) printf 'Shadowsocks' ;;
+        hysteria2) printf 'Hysteria2' ;;
+        socks) printf 'SOCKS5' ;;
+        *) return 1 ;;
+    esac
+}
+
+automatic_node_name() {
+    local protocol
+    protocol=$(node_protocol_name "$2") || return 1
+    # Use the in-progress metadata so names are unique across a whole batch.
+    jq -er --arg base "$1-$protocol" --arg exclude "${3:-}" '
+        [.nodes | to_entries[] | select(.key != $exclude) | .value.name | strings | ascii_downcase] as $used |
+        def next_name($i):
+            (if $i == 1 then $base else "\($base)-\($i)" end) as $name |
+            if ($used | index($name | ascii_downcase)) != null then next_name($i+1) else $name end;
+        next_name(1)'
+}
+
+# Input: name prefix, server, SNI, first port, optional --auto-name, then protocol/limit pairs.
 # Validate and commit the whole batch in one restart. No partial batch on failure.
 create_batch() (
-    local prefix=$1 server=$2 sni=$3 port=$4; shift 4
+    local prefix=$1 server=$2 sni=$3 port=$4 name_mode=manual; shift 4
+    if [[ ${1:-} == --auto-name ]]; then name_mode=auto; shift; fi
     local config meta i=0 total=$(($#/2)) proto limit tag name credential pair private public sid inbound
     local stage file links created
     local -a tags=() ports=()
@@ -331,8 +456,10 @@ create_batch() (
         tag="pnm-${proto}-$(random_hex 8)" || return 1
         if jq -e --arg t "$tag" 'any(.inbounds[]?; .tag==$t)' <<<"$config" >/dev/null ||
            jq -e --arg t "$tag" '.nodes|has($t)' <<<"$meta" >/dev/null; then err '节点 ID 冲突。'; return 1; fi
-        name=$prefix
-        if (( total > 1 )); then name="$prefix-$i-$proto"; fi
+        if [[ $name_mode == auto ]]; then
+            name=$(automatic_node_name "$prefix" "$proto" <<<"$meta") || return 1
+        elif (( total > 1 )); then name="$prefix-$i-$proto"
+        else name=$prefix; fi
         public=''; private=''; sid=''
         case "$proto" in
             vless|vmess) credential=$(new_uuid) || return 1 ;;
@@ -353,8 +480,8 @@ create_batch() (
             .route.rules = ([{inbound:[$item[0].tag],network:"udp",action:"reject"}] + (.route.rules // []))
           else . end' <<<"$config") || return 1
         created=$(date -u +%FT%TZ)
-        meta=$(jq -c --arg tag "$tag" --arg name "$name" --arg server "$server" --arg public "$public" --argjson limit "$limit" --arg created "$created" \
-            '.nodes[$tag]={name:$name,server:$server,public_key:$public,created_at:$created,quota_bytes:$limit}' <<<"$meta") || return 1
+        meta=$(jq -c --arg tag "$tag" --arg name "$name" --arg mode "$name_mode" --arg server "$server" --arg public "$public" --argjson limit "$limit" --arg created "$created" \
+            '.nodes[$tag]={name:$name,name_mode:$mode,server:$server,public_key:$public,created_at:$created,quota_bytes:$limit}' <<<"$meta") || return 1
         tags+=("$tag")
     done
     printf '%s\n' "$config" > "$stage/config.json" && printf '%s\n' "$meta" > "$stage/meta.json" || return 1
@@ -375,12 +502,12 @@ create_batch() (
 )
 
 interactive_add() {
-    local kind=$1 count prefix sni='' port first i quota input confirm default_name=$1 need_quota=0
+    local kind=$1 count prefix sni='' port first i quota input confirm need_quota=0
     local -a protocols=() args=()
     ensure_dependencies || return 1
     case "$kind" in
-        dual) protocols=(vless hysteria2); default_name=VPS ;;
-        triple) protocols=(vless hysteria2 socks); default_name=VPS ;;
+        dual) protocols=(vless hysteria2) ;;
+        triple) protocols=(vless hysteria2 socks) ;;
         *)
             prompt_read '数量 [1，最多 20]：' count || return 1
             count=${count:-1}
@@ -390,9 +517,26 @@ interactive_add() {
     if [[ " ${protocols[*]} " == *' socks '* ]]; then
         warn 'SOCKS5 仅转发 TCP，用户名和密码在网络上以明文传输。仅在可信网络或加密隧道内使用，建议按来源 IP 限制访问。'
     fi
-    prompt_read "节点名称或前缀 [$default_name]：" prefix || return 1
-    prefix=${prefix:-$default_name}
     ask_server || return 1
+    local ip country='' suggestion
+    if ip=$(geo_target "$SERVER_ADDRESS" "${DETECTED_PUBLIC_IP:-}"); then
+        ok "正在通过 Country.is 查询公网 IP $ip 的国家或地区…"
+        country=$(geo_country "$ip") || country=''
+    fi
+    if [[ -z "$country" ]]; then
+        warn '没有可用的公网 IP 或国家查询失败。可手动填写名称，回车使用 VPS 加协议名。'
+        country=VPS
+    fi
+    if (( ${#protocols[@]} == 1 )); then
+        suggestion="$country-$(node_protocol_name "${protocols[0]}")"
+    else
+        suggestion="$country-协议名"
+    fi
+    prompt_read "节点名称或前缀（回车自动命名，输入文字可自定义）[$suggestion]：" prefix || return 1
+    if [[ -z "$prefix" ]]; then
+        prefix=$country
+        args+=(--auto-name)
+    fi
     if [[ " ${protocols[*]} " == *' vless '* ]]; then
         prompt_read "Reality SNI 域名 [$DEFAULT_SNI]：" sni || return 1
         sni=${sni:-$DEFAULT_SNI}
@@ -1500,19 +1644,82 @@ subscription_menu() {
         esac
     done
 }
-rename_node() (
-    local tag=$1 name=$2 tmp prev
-    [[ ${#name} -le 80 && -n "${name//[[:space:]]/}" && "$name" != *[[:cntrl:]]* ]] || { err '名称需为 1–80 个字符。'; return 1; }
-    acquire_lock && require_managed_node "$tag" || return 1
+# Commit a name-only edit while holding the existing lock. Keep both feeds in
+# sync; leave listener configuration, credentials and running services untouched.
+commit_node_names() (
+    local tmp prev
+    [[ $LOCK_HELD == 1 ]] || return 1
     prev=$(mktemp "$BACKUP_DIR/rename.XXXXXXXX") && cp -- "$META_FILE" "$prev" || return 1
     tmp=$(mktemp "$STATE_DIR/rename.XXXXXXXX") || return 1
-    if ! jq --arg t "$tag" --arg name "$name" '.nodes[$t].name=$name' "$META_FILE" > "$tmp" ||
+    if ! jq -e 'select(.nodes | type == "object")' > "$tmp" ||
        ! mv -fT -- "$tmp" "$META_FILE"; then rm -f -- "$tmp"; return 1; fi
     if ! refresh_subscriptions; then
         mv -fT -- "$prev" "$META_FILE" || err "无法回退名称，请核对 $prev"
         return 1
     fi
-    ok '名称已修改，连接凭据未变化。'
+    ok '名称已修改，连接凭据未变化。已开启的在线订阅已同步，请在客户端更新订阅。'
+)
+
+rename_node() (
+    local tag=$1 name=$2 updated
+    [[ ${#name} -le 80 && -n "${name//[[:space:]]/}" && "$name" != *[[:cntrl:]]* ]] || { err '名称需为 1–80 个字符。'; return 1; }
+    acquire_lock && require_managed_node "$tag" || return 1
+    updated=$(jq -ce --arg t "$tag" --arg name "$name" '
+        .nodes[$t].name=$name | .nodes[$t].name_mode="manual"' "$META_FILE") || return 1
+    commit_node_names <<<"$updated"
+)
+
+# Upgrade does not rename any node. Preview an explicit selection, without
+# holding the config lock across requests or prompts. Recheck before saving.
+interactive_geo_rename() (
+    local config before proposed choice rows tag proto server ip label old name reply
+    local fallback='' attempted=0 changes=0
+    local -A cache=()
+    ensure_dependencies && feed_has_nodes || { err '没有可重新识别的受管节点。'; return 1; }
+    config=$(cat -- "$CONFIG_FILE") && before=$(cat -- "$META_FILE") || return 1
+    show_node_rows "$config" "$before" || return 1
+    warn 'A 批量识别会跳过只读节点和新版标记的手动名称。旧版名称会先预览，确认后才修改。'
+    prompt_read '输入节点编号，或 A 批量识别（回车取消）：' choice || return 0
+    [[ -n $choice ]] || return 0
+    [[ $choice == [aA] || $choice =~ ^[1-9][0-9]{0,7}$ ]] || { err '请输入编号或 A。'; return 1; }
+    rows=$(jq -r --arg choice "${choice^^}" --argjson m "$before" '
+        (.inbounds // []) | to_entries[] |
+        .value.tag as $t | select(($t|type)=="string" and $m.nodes[$t]!=null) |
+        select(if $choice=="A" then $m.nodes[$t].name_mode!="manual"
+               else ((.key+1)|tostring)==$choice end) |
+        [$t,.value.type,$m.nodes[$t].server] | @tsv' <<<"$config") || return 1
+    [[ -n $rows ]] || { warn '没有可处理的节点。可以用编号单独选择已手动改名的受管节点。'; return 0; }
+    proposed=$before
+    ok '通过 Country.is 查询公网 IP。无法识别的节点保留原名。'
+    while IFS=$'\t' read -r tag proto server; do
+        [[ $tag =~ ^pnm-(vless|vmess|shadowsocks|socks|hysteria2)-[a-f0-9]{16}$ ]] || return 1
+        if [[ $server != *:* ]] && ! _links_valid_ipv4 "$server" && (( !attempted )); then
+            attempted=1
+            fallback=$(detect_public_address) || fallback=''
+        fi
+        ip=$(geo_target "$server" "$fallback") || { warn '未找到可查询的公网 IP，已跳过。'; continue; }
+        if [[ ! -v "cache[$ip]" ]]; then
+            label=$(geo_country "$ip") || label=''
+            cache[$ip]=$label
+        fi
+        label=${cache[$ip]}
+        [[ -n $label ]] || { warn "$ip 识别失败，已保留原名。"; continue; }
+        old=$(jq -er --arg t "$tag" '.nodes[$t].name' <<<"$before") || return 1
+        name=$(automatic_node_name "$label" "$proto" "$tag" <<<"$proposed") || return 1
+        [[ "$old" != "$name" ]] || continue
+        printf '%s  %s → %s\n' "$ip" "$old" "$name"
+        proposed=$(jq -ce --arg t "$tag" --arg name "$name" '
+            .nodes[$t].name=$name | .nodes[$t].name_mode="auto"' <<<"$proposed") || return 1
+        changes=$((changes+1))
+    done <<<"$rows"
+    ((changes)) || { ok '没有需要变更的名称。'; return 0; }
+    prompt_read "确认修改以上 $changes 条名称？[y/N]：" reply || return 0
+    case "${reply,,}" in y|yes) ;; *) ok '已取消。'; return 0 ;; esac
+    acquire_lock || return 1
+    [[ "$(cat -- "$META_FILE")" == "$before" && "$(cat -- "$CONFIG_FILE")" == "$config" ]] || {
+        err '预览后节点已有变化。为避免覆盖其他修改，请重新识别。'; return 1;
+    }
+    commit_node_names <<<"$proposed"
 )
 
 interactive_rename() {
@@ -2218,13 +2425,21 @@ quota_daemon() {
 # Interactive menu. Opening the menu never merges or cleans node configs.
 detect_public_address() {
     local detected
-    detected=$(curl -4fsSL --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null) || detected=''
-    if valid_server "$detected"; then printf '%s\n' "$detected"; fi
+    detected=$(curl -q -4fsS --noproxy '*' --connect-timeout 3 --max-time 5 --max-filesize 128 https://api.ipify.org 2>/dev/null) || detected=''
+    if ! _links_valid_ipv4 "$detected"; then
+        detected=$(curl -q -6fsS --noproxy '*' --connect-timeout 3 --max-time 5 --max-filesize 128 https://api6.ipify.org 2>/dev/null) || return 1
+        _links_valid_ipv6 "$detected" || return 1
+    fi
+    printf '%s\n' "$detected"
 }
 
 ask_server() {
     local default="${1:-}" entered
-    [[ -n "$default" ]] || default=$(detect_public_address)
+    DETECTED_PUBLIC_IP=''
+    if [[ -z "$default" ]]; then
+        default=$(detect_public_address) || default=''
+        DETECTED_PUBLIC_IP=$default
+    fi
     prompt_read "节点连接地址（仅 IP/域名，不含协议端口）[${default:-请填写}]：" entered || return 1
     SERVER_ADDRESS="${entered:-$default}"
     valid_server "$SERVER_ADDRESS" || { err '请输入不带协议和端口的 IP 或域名。'; return 1; }
@@ -2369,14 +2584,16 @@ node_management_menu() {
           '1) 修改节点端口' \
           '2) 重新生成 UUID / 密码' \
           '3) 删除节点' \
-          '4) 修改显示名称' \
+          '4) 手动修改显示名称' \
+          '5) 按 IP 重新识别国家 / 国旗并改名（支持批量）' \
           '0) 返回主菜单'
-        prompt_read '请选择 [0–4]：' option || return 0
+        prompt_read '请选择 [0–5]：' option || return 0
         case "$option" in
             1) interactive_port || warn '端口未修改。' ;;
             2) interactive_rotate || warn '凭据未修改。' ;;
             3) interactive_delete || warn '节点未删除。' ;;
             4) interactive_rename || warn '名称未修改。' ;;
+            5) interactive_geo_rename || warn '自动改名未完成。' ;;
             0) return 0 ;;
             *) warn '请输入菜单中的编号。' ;;
         esac
@@ -2610,10 +2827,10 @@ main_menu() {
     while true; do
         printf '\n========== 独立节点管理 v%s ==========\n' "$MANAGER_VERSION"
         printf '%s\n' \
-          '1) 新增节点（完成后自动显示订阅）' \
+          '1) 新增节点（按 IP 自动命名，完成后显示订阅）' \
           '2) 查看全部节点' \
           '3) 导出单个节点链接' \
-          '4) 节点管理' \
+          '4) 节点管理（手动改名 / 按 IP 重新识别）' \
           '5) 流量管理' \
           '6) 服务与工具' \
           '7) 订阅管理（自定义地址 / HTTPS / 本地导出）' \
@@ -2644,6 +2861,7 @@ main() {
         --help|-h)
             printf '%s\n' '用法：bash proxy-node-manager.sh' \
               '支持 VLESS Reality、VMess WS、Shadowsocks、Hysteria2 和带密码的 SOCKS5 TCP。' \
+              '新增节点回车按公网 IP 自动命名，Country.is 仅接收查询 IP。4 → 4 手动修改，4 → 5 预览后重新识别。' \
               '首次安装默认校验并安装 sing-box 1.14.9，设置 PROXY_SINGBOX_VERSION 可指定其他带发布摘要的版本。' \
               '配置 /etc/sing-box/config.json；名称记录 /etc/sing-box/node-manager/nodes.json。' \
               '已安装的 sing-box 不会自动升级；原始分片 conf 只保留，不重新合并。' \
