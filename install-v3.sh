@@ -12,7 +12,7 @@ cat > "$temp/manager.sh" <<'PNM_EMBEDDED_V3_END' || exit 1
 # Customized from dabadabader/install: advertising removed; independent nodes.
 # Run on your own Linux server. Sourcing this file performs no installation.
 
-MANAGER_VERSION='3.0.2'
+MANAGER_VERSION='3.0.3'
 WORK_DIR="${PROXY_WORK_DIR:-/etc/sing-box}"
 CONFIG_FILE="${WORK_DIR}/config.json"
 STATE_DIR="${WORK_DIR}/node-manager"
@@ -365,9 +365,6 @@ create_batch() (
     file=$(mktemp "$STATE_DIR/created-links-$(date -u +%Y%m%dT%H%M%SZ).XXXXXXXX") || return 1
     if ! apply_candidate "$stage/config.json" "$stage/meta.json"; then rm -f -- "$file"; return 1; fi
     ok "已创建 $total 条节点，下面的链接含密码，请妥善保存。"
-    if [[ -f /root/proxy-links.txt && ! -f "$FEED_STATE" ]]; then
-        warn '原订阅保持不变。要在 Clash Verge 查看新节点，使用订阅管理 2 发布新订阅，或从 1 导出文件。'
-    fi
     cat "$stage/links"
     if mv -f -- "$stage/links" "$file"; then ok "本批链接保存在 $file"; else warn '链接已显示，保存失败。'; fi
     jq -r --argjson tags "$(printf '%s\n' "${tags[@]}" | jq -R . | jq -s .)" '
@@ -416,7 +413,9 @@ interactive_add() {
     case "${confirm,,}" in ''|y|yes) ;; *) ok '已取消。'; return 0 ;; esac
     ( acquire_lock && ensure_singbox ) && ensure_service || return 1
     if ((need_quota)) || quota_enabled; then quota_enable_runtime || return 1; fi
-    create_batch "$prefix" "$SERVER_ADDRESS" "$sni" "$port" "${args[@]}"
+    create_batch "$prefix" "$SERVER_ADDRESS" "$sni" "$port" "${args[@]}" || return 1
+    feed_quick "$SERVER_ADDRESS" || warn '节点已创建。订阅未能完成，请在主菜单按 9 重试，无需重复创建节点。'
+    return 0
 }
 
 require_managed_node() {
@@ -1182,7 +1181,7 @@ render_subscriptions() (
              rules:["GEOIP,CN,DIRECT","MATCH,Proxy"]} end)' > "$clash_tmp" || return 1
     mv -fT -- "$sub_tmp" "$out/sub.txt" && mv -fT -- "$clash_tmp" "$out/clash.yaml"
 )
-# Local exports are private. No site or firewall is changed on node creation.
+# Local snapshots remain private. First online publication requires explicit consent.
 FEED_STATE="$STATE_DIR/publish.json"
 FEED_CONF=/etc/nginx/conf.d/proxy-node-manager.conf
 FEED_ROOT=/var/lib/pnm-subscriptions
@@ -1264,7 +1263,7 @@ feed_owned() {
 
 refresh_subscriptions() {
     # Local files are snapshots. The published pair is kept in sync with live credentials.
-    if [[ -e "$FEED_STATE" || -e "$FEED_CONF" || -L "$FEED_CONF" ]]; then
+    if [[ -e "$FEED_STATE" || -L "$FEED_STATE" || -e "$FEED_CONF" || -L "$FEED_CONF" ]]; then
         feed_owned && switch_release "$FEED_ROOT" "$feed_group" || {
             err '在线订阅更新失败，检查 Nginx 站点与发布目录。'; return 1;
         }
@@ -1277,17 +1276,20 @@ feed_export() (
     jq -e '.nodes | length > 0' "$META_FILE" >/dev/null || {
         err '还没有成功创建的受管节点。旧节点不在此快照中，请先从主菜单 1 新增。'; return 1;
     }
-    warn '该快照不会更新旧版 Clash 链接。菜单 7 → 2 可单独发布受管节点。'
+    warn '本地快照不会更新旧版链接。要查看 Clash Verge 和 v2rayN 订阅，请在主菜单按 9。'
     mkdir -p "$FEED_LOCAL" && switch_release "$FEED_LOCAL" || return 1
     ok "本次快照（含凭据，仅 root 可读）"
     printf '%s\n' "$FEED_LOCAL/current/sub.txt" "$FEED_LOCAL/current/clash.yaml"
 )
 
 feed_urls() {
+    local base
     feed_owned || { err '没有有效的在线订阅。'; return 1; }
-    printf '通用订阅  %s://%s:%s/%s/sub.txt\nClash 订阅  %s://%s:%s/%s/clash.yaml\n' \
-      "$feed_scheme" "$feed_host" "$feed_port" "$feed_token" "$feed_scheme" "$feed_host" "$feed_port" "$feed_token"
-    warn '订阅包含所有受管节点的凭据。只供自己使用，分享单个节点请使用主菜单 3。'
+    base="$feed_scheme://$feed_host:$feed_port/$feed_token"
+    printf '\n===== 在线订阅（自动更新） =====\n'
+    printf 'Clash Verge 订阅\n%s/clash.yaml\n\nv2rayN 订阅\n%s/sub.txt\n\n' "$base" "$base"
+    warn "订阅端口 TCP $feed_port。请核对云安全组和本机防火墙。"
+    warn '链接包含所有受管节点的凭据，请勿公开。以后新增节点只需刷新客户端订阅。主菜单按 9 可再次查看。'
 }
 
 reload_feed() {
@@ -1300,7 +1302,7 @@ feed_probe() {
     for file in sub.txt clash.yaml; do
         # Keep the secret URL out of ps and do not honor external proxy environment variables.
         printf 'url = "%s/%s"\n' "$base" "$file" |
-            curl -q -fsS --max-time 8 --noproxy '*' --resolve "$feed_host:$feed_port:127.0.0.1" -K - |
+            curl -q -fsS --max-time 8 --noproxy '*' --connect-to "$feed_host:$feed_port:127.0.0.1:$feed_port" -K - |
             cmp -s -- - "$FEED_ROOT/current/$file" || return 1
     done
 }
@@ -1331,7 +1333,7 @@ feed_disable() (
 
 feed_activate() (
     local scheme=$1 host=$2 port=$3 cert=$4 key=$5 group token tmp conf
-    acquire_lock && [[ -f "$CONFIG_FILE" ]] || return 1
+    acquire_lock && feed_has_nodes || { err '订阅需要可读取的受管节点。'; return 1; }
     valid_server "$host" && valid_port "$port" && [[ $host != *:* && $host != *'['* ]] || return 1
     port_in_use "$port" && { err '该端口已使用。'; return 1; }
     for tmp in "$FEED_CONF" "$FEED_ROOT" "$FEED_STATE"; do
@@ -1359,24 +1361,27 @@ feed_activate() (
     printf '%s\n' "$token" | jq -R --arg scheme "$scheme" --arg host "$host" --arg port "$port" --arg group "$group" \
        --arg key "$key" --arg cert "$cert" \
        '{scheme:$scheme,host:$host,port:$port,group:$group,key:$key,cert:$cert,token:.}' > "$tmp" || return 1
-    feed_read "$tmp" && mkdir -m 711 -- "$FEED_ROOT" || return 1
+    feed_read "$tmp" && mkdir -- "$FEED_ROOT" || return 1
     created=1
+    chmod 711 -- "$FEED_ROOT" || return 1
     conf=$(mktemp /etc/nginx/conf.d/.pnm-new.XXXXXXXX) || return 1
     if switch_release "$FEED_ROOT" "$group" && feed_nginx > "$conf" && ln -- "$conf" "$FEED_CONF" &&
        ln -- "$tmp" "$FEED_STATE" && reload_feed && sleep 1 && feed_probe; then
         committed=1
-        ok "在线订阅已通过本机检查。请核对云安全组和 TCP $port。"
+        ok "两条订阅已通过本机下载检查。"
         feed_urls
         return $?
     fi
-    err '发布未通过本机检查，撤销本次发布。HTTPS 需证书链有效且域名匹配。'
+    err '两条订阅未能全部通过本机检查，正在撤销本次发布。请检查 Nginx 和端口。'
+    [[ $scheme != https ]] || warn 'HTTPS 需证书链有效且域名匹配。'
     return 1
 )
 
 interactive_publish() {
     local scheme host port key=- cert=- answer
     [[ "$(service_backend)" == systemd ]] || { err '在线发布需要 systemd 和 Nginx。'; return 1; }
-    [[ -f "$CONFIG_FILE" && ! -e "$FEED_STATE" ]] || { err '请先创建节点，或关闭已有的在线发布。'; return 1; }
+    feed_has_nodes || { err '请先创建受管节点。'; return 1; }
+    if feed_present; then feed_quick; return $?; fi
     prompt_read '发布方式 [1 HTTPS，2 HTTP，0 取消]：' scheme || return 1
     case "$scheme" in
         ''|1) scheme=https
@@ -1395,6 +1400,11 @@ interactive_publish() {
     valid_port "$port" && ! port_in_use "$port" || { err '端口无效或已占用。'; return 1; }
     warn '将发布全部受管节点（包括以后新增的节点），并重载 Nginx。首次安装 Nginx 可能启动默认的 80 端口站点。'
     prompt_read '确认发布请输入 PUBLISH：' answer && [[ $answer == PUBLISH ]] || return 0
+    feed_publish "$scheme" "$host" "$port" "$cert" "$key"
+}
+
+feed_publish() {
+    local scheme=$1 host=$2 port=$3 cert=$4 key=$5
     if command -v nginx >/dev/null; then
         systemctl is-active --quiet nginx || { err '现有 Nginx 未运行。为保护其他站点，请先核对并启动 Nginx。'; return 1; }
     else
@@ -1406,17 +1416,82 @@ interactive_publish() {
     feed_activate "$scheme" "$host" "$port" "$cert" "$key"
 }
 
+# Keep first publication separate from the completed node transaction.
+# Never infer consent from node creation, a previous HTTP site, or an empty reply.
+feed_present() {
+    local path
+    for path in "$FEED_STATE" "$FEED_CONF" "$FEED_ROOT"; do
+        if [[ -e "$path" || -L "$path" ]]; then return 0; fi
+    done
+    return 1
+}
+
+feed_has_nodes() {
+    [[ -f "$META_FILE" && ! -L "$META_FILE" && -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]] &&
+        jq -e '.nodes | type == "object" and length > 0' "$META_FILE" >/dev/null
+}
+
+feed_quick() (
+    local host=${1:-} port answer
+    if feed_present; then
+        # apply_candidate already refreshed both files together. No second publish.
+        acquire_lock && feed_owned || {
+            err '发现已有订阅配置，但未通过归属检查。请在主菜单 7 检查，未覆盖原站点。'; return 1;
+        }
+        if ! feed_probe; then
+            warn '本机下载检查未通过。以下是已保存的地址，请在订阅管理 4 重新检查。'
+        fi
+        feed_urls
+        return $?
+    fi
+    feed_has_nodes || { warn '请先在主菜单 1 新增节点，旧节点的订阅保持不变。'; return 1; }
+    [[ "$(service_backend)" == systemd ]] || { err '在线订阅需要 systemd。可用主菜单 7 → 1 导出文件。'; return 1; }
+    if [[ -z "$host" ]]; then
+        host=$(jq -er '[.nodes[].server] | unique | select(length == 1) | .[0] | strings' "$META_FILE") || host=''
+    fi
+    if [[ -z "$host" || "$host" == *:* ]] || ! valid_server "$host"; then
+        prompt_read '请指定订阅用的服务器 IPv4 或域名（回车跳过）：' host || return 0
+        [[ -n "$host" ]] || return 0
+        valid_server "$host" && [[ "$host" != *:* ]] || { err '地址无效，未发布。'; return 1; }
+    fi
+    # Prefer the usual port, never take over an existing listener.
+    for ((port=18443; port<18543; port++)); do
+        if ! port_in_use "$port"; then break; fi
+    done
+    ((port<18543)) || { err '没有空闲订阅端口，请从主菜单 7 → 2 指定其他端口。'; return 1; }
+    printf '\n首次开启 Clash Verge 和 v2rayN 在线订阅（HTTP，%s，TCP %s）\n' "$host" "$port"
+    warn '所有受管节点（含以后新增的节点）的密码将通过 HTTP 明文传输。持有链接即可下载，公网建议使用主菜单 7 → 2 设置 HTTPS。'
+    if command -v nginx >/dev/null; then
+        warn '将重载 Nginx，不更改防火墙或原有订阅。'
+    else
+        warn '将安装并启动 Nginx，可能同时启用默认的 80 端口站点。不更改防火墙。'
+    fi
+    prompt_read '确认开启 HTTP 订阅？输入 y 开启，以后自动更新（回车跳过）：' answer || answer=''
+    case "${answer,,}" in
+        y|yes) feed_publish http "$host" "$port" - - ;;
+        *) ok '未开启在线订阅。随时可在主菜单按 9 生成链接。' ;;
+    esac
+)
+
+# On an interactive install/upgrade, include previously created managed nodes.
+# Opening the local menu and starting background services must never prompt here.
+feed_on_install() {
+    [[ -t 0 && "${BASH_SOURCE[0]}" != "$MANAGER_PATH" ]] || return 0
+    command -v jq >/dev/null && feed_has_nodes || return 0
+    feed_quick || warn '原节点已保留。可在主菜单按 9 重试订阅。'
+}
+
 subscription_menu() {
     local choice answer
     ensure_dependencies || return 1
     while true; do
-        printf '\n%s\n' '订阅管理' '1) 导出本地快照（不联网）' '2) 开启在线订阅（默认 HTTPS）' \
-            '3) 查看在线链接' '4) 重新生成并检查在线订阅' '5) 关闭发布 / 撤销链接' '0) 返回'
+        printf '\n%s\n' '订阅管理' '1) 导出本地快照（不联网）' '2) 自定义在线订阅（域名 / HTTPS / 端口）' \
+            '3) 查看或快速生成 Clash Verge / v2rayN 订阅' '4) 重新生成并检查在线订阅' '5) 关闭发布 / 撤销链接' '0) 返回'
         prompt_read '请选择 [0–5]：' choice || return 0
         case "$choice" in
             1) feed_export || warn '导出失败。' ;;
             2) interactive_publish || warn '发布未完成。' ;;
-            3) feed_urls ;;
+            3) feed_quick ;;
             4) ( acquire_lock && feed_owned && refresh_subscriptions && feed_probe ) && ok '在线订阅已刷新并通过本机检查。' || warn '重新生成或本机检查失败。' ;;
             5) prompt_read '确认关闭请输入 OFF（重开会生成新地址）：' answer || return 0
                if [[ $answer == OFF ]]; then feed_disable || warn '关闭未完成。'; fi ;;
@@ -2535,16 +2610,17 @@ main_menu() {
     while true; do
         printf '\n========== 独立节点管理 v%s ==========\n' "$MANAGER_VERSION"
         printf '%s\n' \
-          '1) 新增节点（完成后自动显示链接）' \
+          '1) 新增节点（完成后自动显示订阅）' \
           '2) 查看全部节点' \
-          '3) 导出节点链接' \
+          '3) 导出单个节点链接' \
           '4) 节点管理' \
           '5) 流量管理' \
           '6) 服务与工具' \
-          '7) 订阅管理（通用 / Clash / HTTPS）' \
+          '7) 订阅管理（自定义地址 / HTTPS / 本地导出）' \
           '8) 快速创建 VLESS + Hysteria2 + SOCKS5' \
+          '9) 查看或生成 Clash Verge 和 v2rayN 订阅' \
           '0) 退出'
-        prompt_read '请选择 [0–8]：' option || return 0
+        prompt_read '请选择 [0–9]：' option || return 0
         case "$option" in
             1) add_node_menu ;;
             2) ensure_dependencies && list_nodes || warn '无法读取节点列表。' ;;
@@ -2554,6 +2630,7 @@ main_menu() {
             6) service_menu; [[ ${MANAGER_UNINSTALLED:-0} != 1 ]] || return 0 ;;
             7) subscription_menu ;;
             8) interactive_add triple || warn '本次操作未完成。' ;;
+            9) ensure_dependencies && feed_quick ;;
             0) return 0 ;;
             *) warn '请输入菜单中的编号。' ;;
         esac
@@ -2589,6 +2666,7 @@ main() {
         warn '检测到可能的旧版独立服务。它的 Hysteria 和订阅不会自动导入、停止或替换。'
     fi
     install_local_shortcut || { err 'menu 入口安装未完成，停止本次启动。'; return 1; }
+    feed_on_install
     main_menu
 }
 
