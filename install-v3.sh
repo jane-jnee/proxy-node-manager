@@ -12,7 +12,7 @@ cat > "$temp/manager.sh" <<'PNM_EMBEDDED_V3_END' || exit 1
 # Customized from dabadabader/install: advertising removed; independent nodes.
 # Run on your own Linux server. Sourcing this file performs no installation.
 
-MANAGER_VERSION='3.0.0'
+MANAGER_VERSION='3.0.1'
 WORK_DIR="${PROXY_WORK_DIR:-/etc/sing-box}"
 CONFIG_FILE="${WORK_DIR}/config.json"
 STATE_DIR="${WORK_DIR}/node-manager"
@@ -475,26 +475,45 @@ delete_node_data() (
     local result=$?; rm -f -- "$candidate" "$meta_candidate"; return "$result"
 )
 
+# List and select against the same snapshot. A menu number is never a node ID.
+show_node_rows() {
+    printf '编号\t名称\t协议\t端口\t来源\n'
+    jq -r --argjson meta "$2" '(.inbounds // []) | to_entries[] | .key as $i | .value as $n |
+      ($n.tag // "") as $tag |
+      (if $tag=="" then null else $meta.nodes[$tag] end) as $m |
+      [($i+1),($m.name // (if $tag!="" then $tag else "旧节点-\($n.listen_port // ($i+1))" end)),
+       $n.type,($n.listen_port // "—"),(if $m!=null then "本工具" else "原有配置/只读" end)] | @tsv' <<<"$1"
+}
+
 list_nodes() {
     local config metadata
     config=$(read_current_config) && metadata=$(read_metadata) || return 1
-    printf '编号\t名称\t协议\t端口\t来源\n'
-    jq -r --argjson meta "$metadata" '(.inbounds // []) | to_entries[] | .key as $i | .value as $n |
-      [($i+1),($meta.nodes[$n.tag // ""].name // $n.tag // "无名称"),$n.type,($n.listen_port // "—"),
-      (if $meta.nodes[$n.tag // ""] != null then "本工具" else "原有配置/只读" end)] | @tsv' <<<"$config"
+    show_node_rows "$config" "$metadata"
 }
 
-choose_node() {
-    local index config tag
-    list_nodes || return 1
+pick_node_row() {
+    local index
+    show_node_rows "$1" "$2" || return 1
     prompt_read '输入节点编号（回车取消）：' index || return 1
     [[ -n "$index" ]] || return 1
-    [[ "$index" =~ ^[1-9][0-9]*$ ]] || { err '节点编号无效。'; return 1; }
-    config=$(read_current_config) || return 1
-    tag=$(jq -r --argjson i "$((10#$index-1))" '.inbounds[$i].tag // empty' <<<"$config")
-    [[ -n "$tag" ]] || { err '节点不存在或缺少 tag。'; return 1; }
+    [[ "$index" =~ ^[1-9][0-9]{0,7}$ ]] || { err '节点编号无效。'; return 1; }
+    SELECTED_ROW=$((10#$index - 1))
+    jq -e --argjson i "$SELECTED_ROW" '.inbounds[$i] | type=="object"' <<<"$1" >/dev/null || {
+        err '该编号不存在，请按列表编号重新选择。'; return 1;
+    }
+}
+
+# Only the read-only export below can select an inbound without a tag.
+choose_node() {
+    local config metadata tag
+    SELECTED_TAG=''
+    config=$(read_current_config) && metadata=$(read_metadata) || return 1
+    pick_node_row "$config" "$metadata" || return 1
+    tag=$(jq -r --argjson i "$SELECTED_ROW" '.inbounds[$i].tag // empty' <<<"$config") || return 1
+    [[ -n "$tag" ]] || { err '旧节点仅供查看和导出，请用主菜单 3。'; return 1; }
     SELECTED_TAG="$tag"
 }
+
 # Official downloads, dependency installation and service control.
 valid_version() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; }
 get_latest_version() {
@@ -2083,16 +2102,40 @@ ask_server() {
     valid_server "$SERVER_ADDRESS" || { err '请输入不带协议和端口的 IP 或域名。'; return 1; }
 }
 
-interactive_show_link() {
-    local default metadata links
+interactive_show_link() (
+    local config metadata inbound tag node default links current_config current_metadata count reply
     ensure_dependencies || return 1
-    choose_node || return 1
-    metadata=$(read_metadata) || return 1
-    default=$(jq -r --arg tag "$SELECTED_TAG" '.nodes[$tag].server // empty' <<<"$metadata")
+    config=$(read_current_config) && metadata=$(read_metadata) || return 1
+    pick_node_row "$config" "$metadata" || return 1
+    inbound=$(jq -ce --argjson i "$SELECTED_ROW" '.inbounds[$i]' <<<"$config") || return 1
+    tag=$(jq -er '(.tag // "") | strings | select(all(explode[]; .>=32 and .!=127))' <<<"$inbound") || {
+        err '节点标签无效，已取消导出。'; return 1;
+    }
+    if [[ -n "$tag" ]]; then
+        jq -e --arg tag "$tag" '[.inbounds[] | select(.tag==$tag)] | length==1' <<<"$config" >/dev/null || {
+            err '节点标签重复，已取消导出。'; return 1;
+        }
+        node=$(jq -ce --arg tag "$tag" '.nodes[$tag] // {}' <<<"$metadata") || return 1
+    else
+        # install-dual.sh left tag unset. Do not invent one or touch the running config.
+        node=$(jq -c '{name:(if .type=="vless" then "VLESS-Reality" else "\(.type)-\(.listen_port)" end)}' <<<"$inbound") || return 1
+        ok '正在只读导出所选旧节点，请核对客户端要连接的服务器地址。'
+    fi
+    count=$(jq -r '(.users // []) | length' <<<"$inbound") || return 1
+    if ((count > 1)); then
+        prompt_read "该端口有 $count 个用户。输入 ALL 才会显示该端口全部链接，其他输入取消：" reply || return 1
+        [[ "$reply" == ALL ]] || { ok '已取消。'; return 0; }
+    fi
+    default=$(jq -r '.server // empty' <<<"$node") || return 1
     ask_server "$default" || return 1
-    links=$(generate_links "$SELECTED_TAG" "$SERVER_ADDRESS") || return 1
-    printf '\n复制下方完整链接：\n%s\n\n' "$links"
-}
+    # generate_links with an empty tag exports all inbounds. Render only the selected object.
+    links=$(_links_render_inbound "$inbound" "$node" "$SERVER_ADDRESS") || return 1
+    current_config=$(read_current_config) && current_metadata=$(read_metadata) || return 1
+    if [[ "$config" != "$current_config" || "$metadata" != "$current_metadata" ]]; then
+        err '选择期间节点配置已变化，请重新选择。'; return 1
+    fi
+    printf '\n复制下方完整链接（含凭据，请勿公开）：\n%s\n\n' "$links"
+)
 
 interactive_port() {
     local port
