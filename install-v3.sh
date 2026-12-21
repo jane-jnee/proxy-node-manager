@@ -12,7 +12,7 @@ cat > "$temp/manager.sh" <<'PNM_EMBEDDED_V3_END' || exit 1
 # Customized from dabadabader/install: advertising removed; independent nodes.
 # Run on your own Linux server. Sourcing this file performs no installation.
 
-MANAGER_VERSION='3.0.1'
+MANAGER_VERSION='3.0.2'
 WORK_DIR="${PROXY_WORK_DIR:-/etc/sing-box}"
 CONFIG_FILE="${WORK_DIR}/config.json"
 STATE_DIR="${WORK_DIR}/node-manager"
@@ -160,7 +160,12 @@ validate_config() {
     local candidate="$1"
     jq -e 'type == "object" and ((.inbounds // []) | type == "array")' "$candidate" >/dev/null || return 1
     [[ -x "$SB_BIN" ]] || { err "缺少 sing-box 主程序：$SB_BIN"; return 1; }
-    (cd "$WORK_DIR" && "$SB_BIN" check -c "$candidate")
+    if [[ ${PNM_PACKAGE:-0} == 1 ]]; then
+        # Validate just the candidate under the package's real working directory.
+        "$SB_BIN" -D /var/lib/sing-box -c "$candidate" check
+    else
+        (cd "$WORK_DIR" && "$SB_BIN" check -c "$candidate")
+    fi
 }
 
 restore_transaction() {
@@ -360,6 +365,9 @@ create_batch() (
     file=$(mktemp "$STATE_DIR/created-links-$(date -u +%Y%m%dT%H%M%SZ).XXXXXXXX") || return 1
     if ! apply_candidate "$stage/config.json" "$stage/meta.json"; then rm -f -- "$file"; return 1; fi
     ok "已创建 $total 条节点，下面的链接含密码，请妥善保存。"
+    if [[ -f /root/proxy-links.txt && ! -f "$FEED_STATE" ]]; then
+        warn '原订阅保持不变。要在 Clash Verge 查看新节点，使用订阅管理 2 发布新订阅，或从 1 导出文件。'
+    fi
     cat "$stage/links"
     if mv -f -- "$stage/links" "$file"; then ok "本批链接保存在 $file"; else warn '链接已显示，保存失败。'; fi
     jq -r --argjson tags "$(printf '%s\n' "${tags[@]}" | jq -R . | jq -s .)" '
@@ -611,23 +619,64 @@ service_backend() {
     else err '需要 systemd 或 OpenRC 服务管理器。'; return 1; fi
 }
 
+# Accept the system package only if it reads exactly the config we manage.
+pnm_package_layout() (
+    local prop caps
+    local -a files
+    [[ $1 == '/usr/bin/sing-box -D /var/lib/sing-box -C /etc/sing-box run' &&
+       $2 == sing-box && "$SB_BIN" == /usr/bin/sing-box && -x $SB_BIN &&
+       "$WORK_DIR" == /etc/sing-box && ! -L "$WORK_DIR" &&
+       "$CONFIG_FILE" == /etc/sing-box/config.json && -f "$CONFIG_FILE" &&
+       ! -L "$CONFIG_FILE" && -d /var/lib/sing-box ]] || {
+        err '启动命令、服务账号、程序或配置路径不匹配，未接管。'; return 1;
+    }
+    [[ $(systemctl show sing-box.service -p NeedDaemonReload --value) == no ]] || {
+        err '服务文件可能已变化，请先核对 systemd 配置。'; return 1;
+    }
+    # A directory run merges all its top-level JSON files, including hidden ones.
+    unset GLOBIGNORE
+    shopt -s nullglob dotglob
+    files=("$WORK_DIR"/*.json)
+    [[ ${#files[@]} == 1 && ${files[0]} == "$CONFIG_FILE" ]] || {
+        err '发现多个 JSON 文件或缺少主配置，保留原服务。'; return 1;
+    }
+    # The package already supplies this capability. Never grant it here.
+    for prop in AmbientCapabilities CapabilityBoundingSet; do
+        caps=$(systemctl show sing-box.service -p "$prop" --value) || return 1
+        [[ " ${caps,,} " == *' cap_dac_read_search '* && $caps != '~'* ]] || {
+            err "无法确认原服务有权读取私有配置和证书（$prop），未调整权限。"; return 1;
+        }
+    done
+)
+
 ensure_service() {
     local backend unit existing user argv
+    PNM_PACKAGE=0
     backend=$(service_backend) || return 1
     if [[ "$backend" == systemd ]]; then
-        existing=$(systemctl show sing-box.service -p LoadState --value 2>/dev/null) || existing='not-found'
-        if [[ "$existing" != not-found && -n "$existing" ]]; then
-            existing=$(systemctl show sing-box.service -p ExecStart --value) || return 1
-            user=$(systemctl show sing-box.service -p User --value) || return 1
-            argv="${existing#*argv\[\]=}"
-            [[ "$argv" != "$existing" ]] || { err '无法识别已有服务的启动参数，保留原服务。'; return 1; }
-            argv="${argv%%;*}"
-            argv=$(printf '%s' "$argv" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-            if [[ "$argv" != "$SB_BIN run -c $CONFIG_FILE" || ( -n "$user" && "$user" != root ) ]]; then
-                err '发现服务使用其他程序、配置位置或用户。本工具保留该服务，请先核对接管方式。'; return 1
-            fi
-            return 0
-        fi
+        existing=$(systemctl show sing-box.service -p LoadState --value) || return 1
+        case "$existing" in
+            loaded)
+                existing=$(systemctl show sing-box.service -p ExecStart --value) || return 1
+                user=$(systemctl show sing-box.service -p User --value) || return 1
+                argv="${existing#*argv\[\]=}"
+                [[ "$argv" != "$existing" && $argv != *'argv[]='* ]] || {
+                    err '无法确认现有服务的唯一启动命令，保留原服务。'; return 1;
+                }
+                argv="${argv%%;*}"
+                argv=$(printf '%s' "$argv" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+                if [[ $argv == "$SB_BIN run -c $CONFIG_FILE" && ( -z "$user" || "$user" == root ) ]]; then
+                    return 0
+                fi
+                [[ $existing == *'path=/usr/bin/sing-box ;'* || $existing == *'path=/usr/bin/sing-box;'* ]] || {
+                    err '现有程序路径不匹配，保留原服务。'; return 1;
+                }
+                pnm_package_layout "$argv" "$user" || return 1
+                PNM_PACKAGE=1
+                return 0 ;;
+            not-found) ;;
+            *) err '现有服务未正常加载，保留原服务。'; return 1 ;;
+        esac
         unit=/etc/systemd/system/sing-box.service
         [[ ! -e "$unit" ]] || { err "存在未加载的服务文件，保留：$unit"; return 1; }
         [[ "$WORK_DIR" == /etc/sing-box && "$SB_BIN" == /etc/sing-box/sing-box ]] || {
@@ -1225,6 +1274,10 @@ refresh_subscriptions() {
 
 feed_export() (
     acquire_lock && [[ -f "$CONFIG_FILE" ]] || { err '请先创建节点。'; return 1; }
+    jq -e '.nodes | length > 0' "$META_FILE" >/dev/null || {
+        err '还没有成功创建的受管节点。旧节点不在此快照中，请先从主菜单 1 新增。'; return 1;
+    }
+    warn '该快照不会更新旧版 Clash 链接。菜单 7 → 2 可单独发布受管节点。'
     mkdir -p "$FEED_LOCAL" && switch_release "$FEED_LOCAL" || return 1
     ok "本次快照（含凭据，仅 root 可读）"
     printf '%s\n' "$FEED_LOCAL/current/sub.txt" "$FEED_LOCAL/current/clash.yaml"
