@@ -12,7 +12,7 @@ cat > "$temp/manager.sh" <<'PNM_EMBEDDED_V3_END' || exit 1
 # Customized from dabadabader/install: advertising removed; independent nodes.
 # Run on your own Linux server. Sourcing this file performs no installation.
 
-MANAGER_VERSION='3.0.4'
+MANAGER_VERSION='3.0.5'
 WORK_DIR="${PROXY_WORK_DIR:-/etc/sing-box}"
 CONFIG_FILE="${WORK_DIR}/config.json"
 STATE_DIR="${WORK_DIR}/node-manager"
@@ -558,7 +558,7 @@ interactive_add() {
     ( acquire_lock && ensure_singbox ) && ensure_service || return 1
     if ((need_quota)) || quota_enabled; then quota_enable_runtime || return 1; fi
     create_batch "$prefix" "$SERVER_ADDRESS" "$sni" "$port" "${args[@]}" || return 1
-    feed_quick "$SERVER_ADDRESS" || warn '节点已创建。订阅未能完成，请在主菜单按 9 重试，无需重复创建节点。'
+    feed_quick "$SERVER_ADDRESS" "$country" || warn '节点已创建。订阅未能完成，请在主菜单按 9 重试，无需重复创建节点。'
     return 0
 }
 
@@ -1373,8 +1373,48 @@ feed_read() {
     fi
 }
 
+# A profile title belongs to the subscription host, independent of node labels.
+# Reuse the lookup from interactive_add only for that same address.
+feed_auto_title() {
+    local host=$1 hint=${2:-} ip fallback=''
+    if [[ -n "$hint" && "$hint" != VPS ]]; then printf '%s\n' "$hint"; return 0; fi
+    if valid_sni "$host"; then fallback=$(detect_public_address) || return 1; fi
+    ip=$(geo_target "$host" "$fallback") || return 1
+    ok "正在通过 Country.is 查询公网 IP $ip 的 Clash 订阅名称…"
+    geo_country "$ip"
+}
+
+feed_default_title() {
+    local title
+    if title=$(feed_auto_title "$@") && [[ -n "$title" ]]; then
+        printf '%s\n' "$title"
+    else
+        warn '国家识别失败，订阅名暂用 VPS。可在 7 → 6 重新识别或自定义。'
+        printf 'VPS\n'
+    fi
+}
+
+# Only canonical, URL-encoded filename bytes enter the Nginx template.
+feed_encode_title() {
+    printf '%s' "$1" | jq -ersR '
+        select(length >= 1 and length <= 60 and test("\\S")) |
+        select(test("[\\x00-\\x1f\\x7f-\\x9f/\\\\:*?\"<>|\\x27]") | not) |
+        select(. != "." and . != "..") | @uri'
+}
+
 feed_nginx() {
-    local ssl='' tls=''
+    local ssl='' tls='' encoded=${1:-} clash
+    # No argument must reproduce v3.0.4 byte for byte, including whitespace.
+    clash="    location = /$feed_token/clash.yaml { alias $FEED_ROOT/current/clash.yaml; }"
+    if [[ -n "$encoded" ]]; then
+        [[ ${#encoded} -le 720 && $encoded =~ ^([a-zA-Z0-9._~-]|%[0-9A-F]{2})+$ ]] || return 1
+        # Adding a location header stops inheritance of the server's no-store.
+        clash="    location = /$feed_token/clash.yaml {
+        alias $FEED_ROOT/current/clash.yaml;
+        add_header Cache-Control \"no-store\" always;
+        add_header Content-Disposition \"attachment; filename*=UTF-8''$encoded\";
+    }"
+    fi
     if [[ "$feed_scheme" == https ]]; then
         ssl=' ssl'
         tls="ssl_certificate $feed_cert;
@@ -1395,14 +1435,24 @@ server {
     default_type text/plain;
     add_header Cache-Control "no-store" always;
     location = /$feed_token/sub.txt { alias $FEED_ROOT/current/sub.txt; }
-    location = /$feed_token/clash.yaml { alias $FEED_ROOT/current/clash.yaml; }
+$clash
     location / { return 404; }
 }
 NGINX
 }
 feed_owned() {
-    feed_read && [[ -f "$FEED_CONF" && ! -L "$FEED_CONF" && -d "$FEED_ROOT" && ! -L "$FEED_ROOT" ]] &&
-        cmp -s -- "$FEED_CONF" <(feed_nginx)
+    local checked
+    feed_title='' feed_encoded=''
+    feed_read && [[ -f "$FEED_CONF" && ! -L "$FEED_CONF" && -d "$FEED_ROOT" && ! -L "$FEED_ROOT" ]] || return 1
+    # Keep the title in just one file so interrupted upgrades cannot desync
+    # publish.json. Validate, round-trip, then compare the entire template.
+    feed_encoded=$(sed -n "s/^        add_header Content-Disposition \"attachment; filename\\*=UTF-8''\\(.*\\)\";$/\\1/p" "$FEED_CONF") || return 1
+    if [[ -n "$feed_encoded" ]]; then
+        [[ ${#feed_encoded} -le 720 && $feed_encoded =~ ^([a-zA-Z0-9._~-]|%[0-9A-F]{2})+$ ]] || return 1
+        feed_title=$(printf '%b' "${feed_encoded//%/\\x}") || return 1
+        checked=$(feed_encode_title "$feed_title") && [[ "$checked" == "$feed_encoded" ]] || return 1
+    fi
+    cmp -s -- "$FEED_CONF" <(feed_nginx "$feed_encoded")
 }
 
 refresh_subscriptions() {
@@ -1432,6 +1482,10 @@ feed_urls() {
     base="$feed_scheme://$feed_host:$feed_port/$feed_token"
     printf '\n===== 在线订阅（自动更新） =====\n'
     printf 'Clash Verge 订阅\n%s/clash.yaml\n\nv2rayN 订阅\n%s/sub.txt\n\n' "$base" "$base"
+    if [[ -n "$feed_title" ]]; then
+        ok "Clash Verge 首次导入显示「$feed_title」。订阅管理 6 可改名。"
+        warn '已导入的卡片会保留旧名，右键卡片 → 编辑信息 → 名称即可修改。'
+    fi
     warn "订阅端口 TCP $feed_port。请核对云安全组和本机防火墙。"
     warn '链接包含所有受管节点的凭据，请勿公开。以后新增节点只需刷新客户端订阅。主菜单按 9 可再次查看。'
 }
@@ -1440,16 +1494,60 @@ reload_feed() {
     nginx -t && systemctl reload nginx || return 1
 }
 
-feed_probe() {
-    local file base
+feed_probe() (
+    local file base headers expected=${1:-${feed_encoded:-}}
     base="$feed_scheme://$feed_host:$feed_port/$feed_token"
+    headers=$(mktemp "$STATE_DIR/headers.XXXXXXXX") || return 1
+    trap 'rm -f -- "$headers"' EXIT
     for file in sub.txt clash.yaml; do
         # Keep the secret URL out of ps and do not honor external proxy environment variables.
         printf 'url = "%s/%s"\n' "$base" "$file" |
-            curl -q -fsS --max-time 8 --noproxy '*' --connect-to "$feed_host:$feed_port:127.0.0.1:$feed_port" -K - |
+            curl -q -fsS --max-time 8 --noproxy '*' --connect-to "$feed_host:$feed_port:127.0.0.1:$feed_port" -D "$headers" -K - |
             cmp -s -- - "$FEED_ROOT/current/$file" || return 1
+        if [[ "$file" == clash.yaml && -n "$expected" ]]; then
+            tr -d '\r' < "$headers" | grep -Fix "Content-Disposition: attachment; filename*=UTF-8''$expected" >/dev/null || return 1
+        fi
     done
-}
+)
+
+# Change only the owned site, never the token, release symlink or credentials.
+# A hard link identifies this transaction's file even if a signal interrupts mv.
+feed_set_title() (
+    local title=$1 encoded stage committed=0
+    [[ $LOCK_HELD == 1 ]] && feed_owned || return 1
+    encoded=$(feed_encode_title "$title") || { err '请使用 1–60 个字符，避开引号、斜杠和文件名特殊符号。'; return 1; }
+    [[ "$feed_encoded" != "$encoded" ]] || return 0
+    stage=$(mktemp -d "${FEED_CONF%/*}/.pnm-title.XXXXXXXX") || return 1
+    trap 'if [[ $committed == 0 && "$stage/installed" -ef "$FEED_CONF" ]]; then
+              mv -fT -- "$stage/previous" "$FEED_CONF" || { err "原站点配置保存在 $stage/previous，请检查 Nginx。"; exit 1; }
+              reload_feed || warn "已恢复原配置文件，请检查 Nginx 重载状态。"
+          fi
+          rm -f -- "$stage/new" "$stage/installed" "$stage/previous"
+          rmdir -- "$stage"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    ln -- "$FEED_CONF" "$stage/previous" && feed_nginx "$encoded" > "$stage/new" &&
+        ln -- "$stage/new" "$stage/installed" && [[ "$stage/previous" -ef "$FEED_CONF" ]] &&
+        mv -fT -- "$stage/new" "$FEED_CONF" && reload_feed && sleep 1 && feed_probe "$encoded" || return 1
+    committed=1
+    ok "Clash Verge 新导入的订阅名为「$title」，原链接不变。"
+)
+
+interactive_feed_title() (
+    local target title expected
+    feed_owned || { err '请先用主菜单 9 开启本工具的在线订阅。'; return 1; }
+    target=$feed_host expected=$feed_token
+    ok "当前 Clash Verge 订阅名为「${feed_title:-clash.yaml}」。只影响新导入的卡片，原链接不变。"
+    prompt_read '输入自定义名称，回车按 IP 重新识别，0 取消：' title || return 0
+    [[ "$title" != 0 ]] || return 0
+    if [[ -z "$title" ]]; then
+        title=$(feed_auto_title "$target") || { warn '识别失败，已保留原名。'; return 1; }
+    fi
+    acquire_lock && feed_owned && [[ "$feed_token" == "$expected" && "$feed_host" == "$target" ]] || {
+        err '订阅已变化，请重新打开菜单。'; return 1;
+    }
+    feed_set_title "$title" && feed_urls
+)
 
 feed_clear_files() {
     local target
@@ -1476,7 +1574,8 @@ feed_disable() (
 )
 
 feed_activate() (
-    local scheme=$1 host=$2 port=$3 cert=$4 key=$5 group token tmp conf
+    local scheme=$1 host=$2 port=$3 cert=$4 key=$5 group token tmp conf encoded
+    encoded=$(feed_encode_title "${6:-VPS}") || return 1
     acquire_lock && feed_has_nodes || { err '订阅需要可读取的受管节点。'; return 1; }
     valid_server "$host" && valid_port "$port" && [[ $host != *:* && $host != *'['* ]] || return 1
     port_in_use "$port" && { err '该端口已使用。'; return 1; }
@@ -1509,8 +1608,8 @@ feed_activate() (
     created=1
     chmod 711 -- "$FEED_ROOT" || return 1
     conf=$(mktemp /etc/nginx/conf.d/.pnm-new.XXXXXXXX) || return 1
-    if switch_release "$FEED_ROOT" "$group" && feed_nginx > "$conf" && ln -- "$conf" "$FEED_CONF" &&
-       ln -- "$tmp" "$FEED_STATE" && reload_feed && sleep 1 && feed_probe; then
+    if switch_release "$FEED_ROOT" "$group" && feed_nginx "$encoded" > "$conf" && ln -- "$conf" "$FEED_CONF" &&
+       ln -- "$tmp" "$FEED_STATE" && reload_feed && sleep 1 && feed_probe "$encoded"; then
         committed=1
         ok "两条订阅已通过本机下载检查。"
         feed_urls
@@ -1557,7 +1656,9 @@ feed_publish() {
         else err '请先安装 Nginx。'; return 1; fi
         systemctl enable --now nginx || return 1
     fi
-    feed_activate "$scheme" "$host" "$port" "$cert" "$key"
+    local title
+    title=$(feed_default_title "$host" "${6:-}") || return 1
+    feed_activate "$scheme" "$host" "$port" "$cert" "$key" "$title"
 }
 
 # Keep first publication separate from the completed node transaction.
@@ -1576,12 +1677,23 @@ feed_has_nodes() {
 }
 
 feed_quick() (
-    local host=${1:-} port answer
+    local host=${1:-} port answer hint=${2:-} target='' title=''
     if feed_present; then
+        # Look up a missing title before taking the lock. Verify the site again
+        # inside the lock, and never overwrite an existing or custom title.
+        if feed_owned && [[ -z "$feed_title" ]]; then
+            target=$feed_host
+            [[ "$host" == "$target" ]] || hint=''
+            title=$(feed_default_title "$target" "$hint") || title=''
+        fi
         # apply_candidate already refreshed both files together. No second publish.
         acquire_lock && feed_owned || {
             err '发现已有订阅配置，但未通过归属检查。请在主菜单 7 检查，未覆盖原站点。'; return 1;
         }
+        if [[ -z "$feed_title" && -n "$title" && "$target" == "$feed_host" ]]; then
+            if feed_set_title "$title"; then feed_urls; return $?; fi
+            warn '未能更新订阅名，请检查 Nginx 后在 7 → 6 重试。'
+        fi
         if ! feed_probe; then
             warn '本机下载检查未通过。以下是已保存的地址，请在订阅管理 4 重新检查。'
         fi
@@ -1594,6 +1706,7 @@ feed_quick() (
         host=$(jq -er '[.nodes[].server] | unique | select(length == 1) | .[0] | strings' "$META_FILE") || host=''
     fi
     if [[ -z "$host" || "$host" == *:* ]] || ! valid_server "$host"; then
+        hint=''
         prompt_read '请指定订阅用的服务器 IPv4 或域名（回车跳过）：' host || return 0
         [[ -n "$host" ]] || return 0
         valid_server "$host" && [[ "$host" != *:* ]] || { err '地址无效，未发布。'; return 1; }
@@ -1612,7 +1725,7 @@ feed_quick() (
     fi
     prompt_read '确认开启 HTTP 订阅？输入 y 开启，以后自动更新（回车跳过）：' answer || answer=''
     case "${answer,,}" in
-        y|yes) feed_publish http "$host" "$port" - - ;;
+        y|yes) feed_publish http "$host" "$port" - - "$hint" ;;
         *) ok '未开启在线订阅。随时可在主菜单按 9 生成链接。' ;;
     esac
 )
@@ -1630,8 +1743,9 @@ subscription_menu() {
     ensure_dependencies || return 1
     while true; do
         printf '\n%s\n' '订阅管理' '1) 导出本地快照（不联网）' '2) 自定义在线订阅（域名 / HTTPS / 端口）' \
-            '3) 查看或快速生成 Clash Verge / v2rayN 订阅' '4) 重新生成并检查在线订阅' '5) 关闭发布 / 撤销链接' '0) 返回'
-        prompt_read '请选择 [0–5]：' choice || return 0
+            '3) 查看或快速生成 Clash Verge / v2rayN 订阅' '4) 重新生成并检查在线订阅' '5) 关闭发布 / 撤销链接' \
+            '6) Clash Verge 订阅卡片改名（自动识别 / 自定义）' '0) 返回'
+        prompt_read '请选择 [0–6]：' choice || return 0
         case "$choice" in
             1) feed_export || warn '导出失败。' ;;
             2) interactive_publish || warn '发布未完成。' ;;
@@ -1639,6 +1753,7 @@ subscription_menu() {
             4) ( acquire_lock && feed_owned && refresh_subscriptions && feed_probe ) && ok '在线订阅已刷新并通过本机检查。' || warn '重新生成或本机检查失败。' ;;
             5) prompt_read '确认关闭请输入 OFF（重开会生成新地址）：' answer || return 0
                if [[ $answer == OFF ]]; then feed_disable || warn '关闭未完成。'; fi ;;
+            6) interactive_feed_title || warn '订阅改名未完成。' ;;
             0) return 0 ;;
             *) warn '请输入菜单中的编号。' ;;
         esac
@@ -2833,7 +2948,7 @@ main_menu() {
           '4) 节点管理（手动改名 / 按 IP 重新识别）' \
           '5) 流量管理' \
           '6) 服务与工具' \
-          '7) 订阅管理（自定义地址 / HTTPS / 本地导出）' \
+          '7) 订阅管理（Clash 卡片改名 / 自定义地址 / HTTPS / 本地导出）' \
           '8) 快速创建 VLESS + Hysteria2 + SOCKS5' \
           '9) 查看或生成 Clash Verge 和 v2rayN 订阅' \
           '0) 退出'
@@ -2862,6 +2977,7 @@ main() {
             printf '%s\n' '用法：bash proxy-node-manager.sh' \
               '支持 VLESS Reality、VMess WS、Shadowsocks、Hysteria2 和带密码的 SOCKS5 TCP。' \
               '新增节点回车按公网 IP 自动命名，Country.is 仅接收查询 IP。4 → 4 手动修改，4 → 5 预览后重新识别。' \
+              '在线订阅首次导入 Clash Verge 时按 IP 显示国旗和名称，7 → 6 可改名，订阅链接不变。' \
               '首次安装默认校验并安装 sing-box 1.14.9，设置 PROXY_SINGBOX_VERSION 可指定其他带发布摘要的版本。' \
               '配置 /etc/sing-box/config.json；名称记录 /etc/sing-box/node-manager/nodes.json。' \
               '已安装的 sing-box 不会自动升级；原始分片 conf 只保留，不重新合并。' \
