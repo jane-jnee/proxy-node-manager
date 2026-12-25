@@ -12,7 +12,7 @@ cat > "$temp/manager.sh" <<'PNM_EMBEDDED_V3_END' || exit 1
 # Customized from dabadabader/install: advertising removed; independent nodes.
 # Run on your own Linux server. Sourcing this file performs no installation.
 
-MANAGER_VERSION='3.0.5'
+MANAGER_VERSION='3.1.0'
 WORK_DIR="${PROXY_WORK_DIR:-/etc/sing-box}"
 CONFIG_FILE="${WORK_DIR}/config.json"
 STATE_DIR="${WORK_DIR}/node-manager"
@@ -633,7 +633,10 @@ show_node_rows() {
       ($n.tag // "") as $tag |
       (if $tag=="" then null else $meta.nodes[$tag] end) as $m |
       [($i+1),($m.name // (if $tag!="" then $tag else "旧节点-\($n.listen_port // ($i+1))" end)),
-       $n.type,($n.listen_port // "—"),(if $m!=null then "本工具" else "原有配置/只读" end)] | @tsv' <<<"$1"
+       $n.type,($n.listen_port // "—"),(if $m==null then "原有配置/只读"
+         elif (($m.relays // [])|length)>0 then "本工具 / 中转 " + (($m.relays|length)|tostring) +
+             (if $m.hide_direct then " / 订阅隐藏直连" else "" end)
+         else "本工具" end)] | @tsv' <<<"$1"
 }
 
 list_nodes() {
@@ -992,6 +995,8 @@ _links_valid_ipv6() {
   local address=$1 left right group ipv4
   local -a left_groups=() right_groups=() groups=()
   [[ $address == *:* && $address =~ ^[A-Fa-f0-9:.]+$ && $address != *:::* ]] || return 1
+  # read -a silently drops a trailing separator. Only :: may touch an edge.
+  [[ ($address != :* || $address == ::*) && ($address != *: || $address == *::) ]] || return 1
   if [[ $address == *.* ]]; then
     ipv4=${address##*:}
     _links_valid_ipv4 "$ipv4" || return 1
@@ -1031,6 +1036,7 @@ _links_valid_hostname() {
 # Also used by the core's valid_server to reject invalid hosts before committing.
 _links_server() {
   local server=${1-} valid=0
+  [[ $server != *[[:cntrl:]]* && $server != *[[:space:]]* ]] || return 1
   [[ $server == \[*\] ]] && server=${server:1:${#server}-2}
   if [[ $server == *:* ]]; then
     _links_valid_ipv6 "$server" && valid=1
@@ -1252,6 +1258,20 @@ render_subscriptions() (
       def unique_label($used; $base; $i):
         (if $i == 1 then $base else "\($base) (\($i))" end) as $name |
         if $used[$name | ascii_downcase] then unique_label($used; $base; $i + 1) else $name end;
+      # Project each managed listener into client endpoints only. Relay data
+      # never supplies auth, TLS, transport, a quota or a new sing-box tag.
+      def endpoints($n; $m):
+        ($m | if has("relays") then .relays else [] end) as $via |
+        if ($via|type)!="array" or
+           (($m|has("hide_direct")) and ($m.hide_direct|type)!="boolean") or
+           ($m.hide_direct and ($via|length)==0) then error("invalid relay settings") else . end |
+        (if $m.hide_direct then empty else {name:$m.name,server:$m.server,port:$n.listen_port} end),
+        ($via[] |
+         if type=="object" and
+            (.name|type=="string" and length<=128 and test("\\S") and (test("[[:cntrl:]]")|not)) and
+            (.server|type=="string" and length>0 and (test("[[:space:][:cntrl:]]")|not)) and
+            (.port|type=="number" and .==floor and .>=1 and .<=65535)
+         then {name,server,port} else error("invalid relay endpoint") end);
       def clash($m):
         .users[0] as $user |
         {name:$m.name, server:($m.server|ltrimstr("[")|rtrimstr("]")), port:.listen_port} +
@@ -1285,11 +1305,14 @@ render_subscriptions() (
         if ($m.name|nonempty|not) or ($m.server|nonempty|not) or
            (($n.users // [])|length) != (if $n.type == "shadowsocks" then 0 else 1 end)
         then error("invalid managed node or unexpected extra users") else . end |
-        unique_label(.used; $m.name; 1) as $name |
-        .used[$name|ascii_downcase] = true |
-        ($m + {name:$name}) as $entry |
-        .rows += [[$n.type,($n|tojson),($entry|tojson),($n|clash($entry)|tojson)]|join("\t")]
-      ) | .rows[]' "$config") || { err '订阅生成失败，请检查节点标签、凭据与名称记录。'; return 1; }
+        reduce endpoints($n; $m) as $endpoint (.;
+          unique_label(.used; $endpoint.name; 1) as $name |
+          .used[$name|ascii_downcase] = true |
+          {name:$name,server:$endpoint.server,public_key:$m.public_key} as $entry |
+          ($n | .listen_port=$endpoint.port) as $client |
+          .rows += [[$n.type,($client|tojson),($entry|tojson),($client|clash($entry)|tojson)]|join("\t")]
+        )
+      ) | .rows[]' "$config") || { err '订阅生成失败，请检查节点标签、凭据、名称和中转记录。'; return 1; }
     while IFS=$'\t' read -r kind inbound node proxy; do
         [[ -n "$kind" ]] || continue
         link=$(_links_render_inbound "$inbound" "$node") || return 1
@@ -1759,20 +1782,20 @@ subscription_menu() {
         esac
     done
 }
-# Commit a name-only edit while holding the existing lock. Keep both feeds in
+# Commit a metadata-only edit while holding the existing lock. Keep both feeds in
 # sync; leave listener configuration, credentials and running services untouched.
-commit_node_names() (
-    local tmp prev
+commit_node_metadata() (
+    local tmp prev message=${1:-'名称已修改，连接凭据未变化。已开启的在线订阅已同步，请在客户端更新订阅。'}
     [[ $LOCK_HELD == 1 ]] || return 1
     prev=$(mktemp "$BACKUP_DIR/rename.XXXXXXXX") && cp -- "$META_FILE" "$prev" || return 1
     tmp=$(mktemp "$STATE_DIR/rename.XXXXXXXX") || return 1
     if ! jq -e 'select(.nodes | type == "object")' > "$tmp" ||
        ! mv -fT -- "$tmp" "$META_FILE"; then rm -f -- "$tmp"; return 1; fi
     if ! refresh_subscriptions; then
-        mv -fT -- "$prev" "$META_FILE" || err "无法回退名称，请核对 $prev"
+        mv -fT -- "$prev" "$META_FILE" || err "无法回退节点记录，请核对 $prev"
         return 1
     fi
-    ok '名称已修改，连接凭据未变化。已开启的在线订阅已同步，请在客户端更新订阅。'
+    ok "$message"
 )
 
 rename_node() (
@@ -1781,7 +1804,7 @@ rename_node() (
     acquire_lock && require_managed_node "$tag" || return 1
     updated=$(jq -ce --arg t "$tag" --arg name "$name" '
         .nodes[$t].name=$name | .nodes[$t].name_mode="manual"' "$META_FILE") || return 1
-    commit_node_names <<<"$updated"
+    commit_node_metadata <<<"$updated"
 )
 
 # Upgrade does not rename any node. Preview an explicit selection, without
@@ -1834,7 +1857,7 @@ interactive_geo_rename() (
     [[ "$(cat -- "$META_FILE")" == "$before" && "$(cat -- "$CONFIG_FILE")" == "$config" ]] || {
         err '预览后节点已有变化。为避免覆盖其他修改，请重新识别。'; return 1;
     }
-    commit_node_names <<<"$proposed"
+    commit_node_metadata <<<"$proposed"
 )
 
 interactive_rename() {
@@ -1843,6 +1866,155 @@ interactive_rename() {
     prompt_read '新的显示名称：' name || return 1
     rename_node "$SELECTED_TAG" "$name"
 }
+
+# The relay is configured on a separate server. Keep only the public entry
+# and its label here. Nothing is installed remotely or added to the listener.
+relay_network() {
+    case "$1" in
+        hysteria2) printf UDP ;;
+        shadowsocks) printf 'TCP + UDP' ;;
+        *) printf TCP ;;
+    esac
+}
+
+relay_address() {
+    if [[ $1 == *:* ]]; then printf '[%s]:%s' "$1" "$2"; else printf '%s:%s' "$1" "$2"; fi
+}
+
+relay_country() {
+    local ip=$1
+    if valid_sni "$ip"; then
+        # Resolve a remote name locally. Never substitute the landing server's
+        # own egress IP for the relay, or send a domain to the country API.
+        command -v getent >/dev/null && command -v timeout >/dev/null || return 1
+        ip=$(timeout 3 getent ahosts "$ip" 2>/dev/null | awk 'NR==1{print $1}') || return 1
+    fi
+    geo_public_ip "$ip" && geo_country "$ip"
+}
+
+relay_rows() {
+    printf '%s\n%s\n' "$1" "$2" | jq -cs '
+        .[1].nodes as $nodes |
+        [.[0].inbounds[]? | . as $n | $nodes[$n.tag // ""] as $m |
+         ($m.relays // []) | to_entries[] |
+         {tag:$n.tag,idx:.key,name:.value.name,server:.value.server,port:.value.port,
+          origin:$m.server,listen:$n.listen_port,kind:$n.type,landing:$m.name,
+          hidden:($m.hide_direct // false),count:($m.relays|length)}]'
+}
+
+show_relay_rows() {
+    printf '编号\t中转名称\t入口 → 落地\t协议\t订阅显示\n'
+    jq -r '
+      def addr($s; $p): (if ($s|contains(":")) then "["+$s+"]" else $s end)+":"+($p|tostring);
+      to_entries[] | (.key+1) as $i | .value |
+      [$i,.name,(addr(.server;.port)+" → "+addr(.origin;.listen)+" ("+.landing+")"),
+       .kind,(if .hidden then "仅中转" else "直连和中转" end)] | @tsv' <<<"$1"
+}
+
+# Do not hold the manager lock across DNS/GeoIP or questions. Recheck both
+# snapshots so a stale menu number can never remove another endpoint.
+save_relay_change() (
+    local current meta
+    acquire_lock || return 1
+    current=$(read_current_config) && meta=$(read_metadata) || return 1
+    [[ "$current" == "$1" && "$meta" == "$2" ]] || {
+        err '选择期间节点已变化，请重新选择。'; return 1;
+    }
+    commit_node_metadata '中转设置已保存，落地节点和凭据未改动。' <<<"$3" || return 1
+    if feed_present; then
+        ok '已同步到原来的两条订阅，请在 Clash Verge 和 v2rayN 中更新订阅。'
+        feed_urls || warn '请在主菜单按 9 查看订阅地址。'
+    else
+        ok '尚未开启在线订阅。主菜单按 9 发布，或 7 → 1 导出本地快照。'
+    fi
+)
+
+interactive_add_relay() (
+    local config=$1 before=$2 tag proto origin listen landing host port country name hidden reply proposed
+    ok '选择一个本工具创建的落地节点。中转共用该节点的凭据和流量额度。'
+    pick_node_row "$config" "$before" || return 1
+    tag=$(jq -er --argjson i "$SELECTED_ROW" '.inbounds[$i].tag | strings | select(length>0)' <<<"$config") &&
+        require_managed_node "$tag" || { err '只能为受管落地节点添加中转。'; return 1; }
+    proto=$(jq -er --argjson i "$SELECTED_ROW" '.inbounds[$i].type' <<<"$config") || return 1
+    listen=$(jq -er --argjson i "$SELECTED_ROW" '.inbounds[$i].listen_port' <<<"$config") || return 1
+    origin=$(jq -er --arg t "$tag" '.nodes[$t].server' <<<"$before") || return 1
+    landing=$(jq -er --arg t "$tag" '.nodes[$t].name' <<<"$before") || return 1
+    hidden=$(jq -r --arg t "$tag" '.nodes[$t].hide_direct // false' <<<"$before") || return 1
+    warn '请自行在中转机配置 Xray Tunnel / dokodemo-door。本工具只更新订阅，不会登录中转机。'
+    [[ $proto != socks ]] || warn 'SOCKS5 明文传输用户名和密码，请仅使用可信网络或加密隧道。'
+    prompt_read '中转入口 IP 或域名（不含端口，回车取消）：' host || return 0
+    [[ -n "$host" ]] || return 0
+    host=$(_links_server "$host") || { err '请输入有效的中转 IP 或域名。'; return 1; }
+    prompt_read "中转入口端口 [默认 $listen]：" port || return 0
+    port=${port:-$listen}
+    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((10#$port <= 65535)) || { err '入口端口应为 1–65535。'; return 1; }
+    # One Tunnel listener cannot forward the same transport to two ports.
+    # TCP and UDP listeners may share a numeric port. Shadowsocks uses both.
+    if ! printf '%s\n%s\n' "$config" "$before" | jq -es --arg kind "$proto" --arg host "$host" --argjson p "$port" '
+        def norm: ascii_downcase | rtrimstr(".");
+        def overlaps: .=="shadowsocks" or $kind=="shadowsocks" or ((.=="hysteria2")==($kind=="hysteria2"));
+        .[1].nodes as $m |
+        [.[0].inbounds[]? | select(.type|overlaps) | . as $n |
+         $m[$n.tag // ""] | objects | (.relays[]?, {server:.server,port:$n.listen_port})] |
+        all(.[]; (.server|norm)!=($host|norm) or .port!=$p)' >/dev/null; then
+        err '该地址和端口已用于相同传输协议的直连或中转，请核对入口。'; return 1
+    fi
+    ok "请将 $(relay_address "$host" "$port") 按 $(relay_network "$proto") 转发到 $(relay_address "$origin" "$listen")。"
+    ok '通过 Country.is 查询中转公网 IP 的国家或地区…'
+    country=$(relay_country "$host") || country=''
+    [[ -n "$country" ]] || { country=中转; warn '未识别中转地区，可自定义名称。'; }
+    prompt_read "中转名称 [$country → $landing]：" name || return 0
+    name=${name:-"$country → $landing"}
+    jq -en --arg name "$name" '$name|length<=128 and test("\\S") and (test("[[:cntrl:]]")|not)' >/dev/null ||
+        { err '中转名称需为 1–128 个字符，不能全为空白或含控制字符。'; return 1; }
+    if [[ "$hidden" == true ]]; then reply='y/N'; else reply='Y/n'; fi
+    prompt_read "订阅中同时显示该节点的直连入口？[$reply]（0 取消）：" reply || return 0
+    case "${reply,,}" in
+        y|yes) hidden=false ;; n|no) hidden=true ;; '') ;; 0) return 0 ;;
+        *) err '请输入 y、n 或 0。'; return 1 ;;
+    esac
+    [[ "$hidden" != true ]] || warn '仅隐藏订阅中的直连条目，落地端口仍可访问。'
+    proposed=$(jq -ce --arg t "$tag" --arg host "$host" --arg name "$name" --argjson port "$port" --argjson hide "$hidden" '
+        .nodes[$t] |= (.relays += [{server:$host,port:$port,name:$name}] | .hide_direct=$hide)' <<<"$before") || return 1
+    save_relay_change "$config" "$before" "$proposed"
+)
+
+interactive_relay() (
+    local action=$1 config before rows choice row tag idx hidden count name proposed reply
+    ensure_dependencies && feed_has_nodes || { err '请先在主菜单 1 创建受管节点。'; return 1; }
+    config=$(read_current_config) && before=$(read_metadata) || return 1
+    if [[ "$action" == add ]]; then interactive_add_relay "$config" "$before"; return $?; fi
+    rows=$(relay_rows "$config" "$before") || return 1
+    [[ "$rows" != '[]' ]] || { ok '尚无中转，请在节点管理按 6 添加。'; return 0; }
+    show_relay_rows "$rows" || return 1
+    [[ "$action" != list ]] || return 0
+    prompt_read '输入中转编号（回车取消）：' choice || return 0
+    [[ -n "$choice" ]] || return 0
+    [[ "$choice" =~ ^[1-9][0-9]{0,7}$ ]] &&
+        row=$(jq -ce --argjson i "$choice" '.[$i-1] | objects' <<<"$rows") || { err '中转编号无效。'; return 1; }
+    tag=$(jq -er .tag <<<"$row") && idx=$(jq -er .idx <<<"$row") && hidden=$(jq -r .hidden <<<"$row") &&
+        count=$(jq -er .count <<<"$row") || return 1
+    case "$action" in
+        remove)
+            name=$(jq -er .name <<<"$row") || return 1
+            warn '只移除订阅条目，已导出的凭据和中转机的转发规则仍有效。'
+            if [[ $hidden == true && $count == 1 ]]; then warn '删除最后一个中转后，订阅会恢复显示该节点的直连入口。'; fi
+            prompt_read "确认删除「$name」？[y/N]：" reply || return 0
+            case "${reply,,}" in y|yes) ;; *) return 0 ;; esac
+            proposed=$(jq -ce --arg t "$tag" --argjson i "$idx" '
+              .nodes[$t] |= (del(.relays[$i]) |
+              if (.relays|length)==0 then del(.relays,.hide_direct) else . end)' <<<"$before") || return 1 ;;
+        visibility)
+            name=$(jq -er .landing <<<"$row") || return 1
+            if [[ "$hidden" == true ]]; then reply=显示; else reply=隐藏; fi
+            warn '仅改变该落地节点在订阅中的显示，不会关闭直连端口。'
+            prompt_read "确认在订阅中${reply}「$name」的直连入口？[y/N]：" reply || return 0
+            case "${reply,,}" in y|yes) ;; *) return 0 ;; esac
+            proposed=$(jq -ce --arg t "$tag" '.nodes[$t].hide_direct |= not' <<<"$before") || return 1 ;;
+        *) return 1 ;;
+    esac
+    save_relay_change "$config" "$before" "$proposed"
+)
 
 # Skip a snapshot if it would replace unrelated inbounds, rules or outbounds.
 external_config() {
@@ -2584,8 +2756,24 @@ interactive_show_link() (
         prompt_read "该端口有 $count 个用户。输入 ALL 才会显示该端口全部链接，其他输入取消：" reply || return 1
         [[ "$reply" == ALL ]] || { ok '已取消。'; return 0; }
     fi
-    default=$(jq -r '.server // empty' <<<"$node") || return 1
-    ask_server "$default" || return 1
+    local route=0 endpoint
+    if jq -e '(.relays // []) | length>0' <<<"$node" >/dev/null; then
+        printf '0\t落地直连（仅单独导出，不改变订阅显示）\n'
+        jq -r '.relays|to_entries[]|[.key+1,.value.name,.value.server,.value.port]|@tsv' <<<"$node" || return 1
+        prompt_read '选择要导出的入口编号（回车取消）：' route || return 0
+        [[ -n "$route" ]] || return 0
+    fi
+    if [[ "$route" == 0 ]]; then
+        default=$(jq -r '.server // empty' <<<"$node") || return 1
+        ask_server "$default" || return 1
+    else
+        [[ "$route" =~ ^[1-9][0-9]{0,7}$ ]] &&
+          endpoint=$(jq -ce --argjson i "$route" '.relays[$i-1] | objects' <<<"$node") ||
+          { err '入口编号无效。'; return 1; }
+        SERVER_ADDRESS=$(jq -er '.server | strings | select(length>0)' <<<"$endpoint") || return 1
+        node=$(jq -ce --argjson r "$endpoint" '.name=$r.name' <<<"$node") || return 1
+        inbound=$(jq -ce --argjson r "$endpoint" '.listen_port=$r.port' <<<"$inbound") || return 1
+    fi
     # generate_links with an empty tag exports all inbounds. Render only the selected object.
     links=$(_links_render_inbound "$inbound" "$node" "$SERVER_ADDRESS") || return 1
     current_config=$(read_current_config) && current_metadata=$(read_metadata) || return 1
@@ -2602,7 +2790,10 @@ interactive_port() {
     prompt_read '新的独立端口（1024–65535）：' port || return 1
     if quota_enabled; then quota_enable_runtime || return 1; fi
     update_node_port "$SELECTED_TAG" "$port" || return 1
-    ok '仅该节点的端口已修改；请重新导入它的链接。'
+    ok '请在客户端更新订阅，或重新导入单独的节点链接。'
+    if jq -e --arg t "$SELECTED_TAG" '(.nodes[$t].relays // [])|length>0' "$META_FILE" >/dev/null; then
+        warn "此节点有中转。请在每台中转机上把转发目标端口改为 $port，入口端口不变。"
+    fi
 }
 
 interactive_rotate() {
@@ -2623,6 +2814,9 @@ interactive_delete() {
     local confirm
     ensure_dependencies || return 1
     choose_node && require_managed_node "$SELECTED_TAG" && ensure_singbox && ensure_service || return 1
+    if jq -e --arg t "$SELECTED_TAG" '(.nodes[$t].relays // [])|length>0' "$META_FILE" >/dev/null; then
+        warn '删除落地节点将一并移除其全部中转订阅条目，请另行关闭中转机上的转发规则。'
+    fi
     prompt_read "删除选中节点 $SELECTED_TAG？输入 DELETE 确认：" confirm || return 1
     [[ "$confirm" == DELETE ]] || { ok '已取消。'; return 0; }
     if quota_enabled; then quota_enable_runtime || return 1; fi
@@ -2701,14 +2895,22 @@ node_management_menu() {
           '3) 删除节点' \
           '4) 手动修改显示名称' \
           '5) 按 IP 重新识别国家 / 国旗并改名（支持批量）' \
+          '6) 添加中转节点（关联落地节点）' \
+          '7) 查看中转节点和转发目标' \
+          '8) 删除中转节点（保留落地节点）' \
+          '9) 显示 / 隐藏订阅中的落地直连' \
           '0) 返回主菜单'
-        prompt_read '请选择 [0–5]：' option || return 0
+        prompt_read '请选择 [0–9]：' option || return 0
         case "$option" in
             1) interactive_port || warn '端口未修改。' ;;
             2) interactive_rotate || warn '凭据未修改。' ;;
             3) interactive_delete || warn '节点未删除。' ;;
             4) interactive_rename || warn '名称未修改。' ;;
             5) interactive_geo_rename || warn '自动改名未完成。' ;;
+            6) interactive_relay add || warn '未添加中转。' ;;
+            7) interactive_relay list || warn '无法读取中转。' ;;
+            8) interactive_relay remove || warn '未删除中转。' ;;
+            9) interactive_relay visibility || warn '未更改订阅显示。' ;;
             0) return 0 ;;
             *) warn '请输入菜单中的编号。' ;;
         esac
@@ -2944,8 +3146,8 @@ main_menu() {
         printf '%s\n' \
           '1) 新增节点（按 IP 自动命名，完成后显示订阅）' \
           '2) 查看全部节点' \
-          '3) 导出单个节点链接' \
-          '4) 节点管理（手动改名 / 按 IP 重新识别）' \
+          '3) 导出单个节点链接（直连 / 中转）' \
+          '4) 节点管理（改名 / IP 识别 / 中转）' \
           '5) 流量管理' \
           '6) 服务与工具' \
           '7) 订阅管理（Clash 卡片改名 / 自定义地址 / HTTPS / 本地导出）' \
@@ -2978,6 +3180,7 @@ main() {
               '支持 VLESS Reality、VMess WS、Shadowsocks、Hysteria2 和带密码的 SOCKS5 TCP。' \
               '新增节点回车按公网 IP 自动命名，Country.is 仅接收查询 IP。4 → 4 手动修改，4 → 5 预览后重新识别。' \
               '在线订阅首次导入 Clash Verge 时按 IP 显示国旗和名称，7 → 6 可改名，订阅链接不变。' \
+              '4 → 6 添加中转，7 查看，8 删除，9 切换直连显示。中转机的端口转发需自行配置。' \
               '首次安装默认校验并安装 sing-box 1.14.9，设置 PROXY_SINGBOX_VERSION 可指定其他带发布摘要的版本。' \
               '配置 /etc/sing-box/config.json；名称记录 /etc/sing-box/node-manager/nodes.json。' \
               '已安装的 sing-box 不会自动升级；原始分片 conf 只保留，不重新合并。' \
