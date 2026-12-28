@@ -12,7 +12,7 @@ cat > "$temp/manager.sh" <<'PNM_EMBEDDED_V3_END' || exit 1
 # Customized from dabadabader/install: advertising removed; independent nodes.
 # Run on your own Linux server. Sourcing this file performs no installation.
 
-MANAGER_VERSION='3.1.0'
+MANAGER_VERSION='3.3.0'
 WORK_DIR="${PROXY_WORK_DIR:-/etc/sing-box}"
 CONFIG_FILE="${WORK_DIR}/config.json"
 STATE_DIR="${WORK_DIR}/node-manager"
@@ -504,7 +504,7 @@ create_batch() (
 interactive_add() {
     local kind=$1 count prefix sni='' port first i quota input confirm need_quota=0
     local -a protocols=() args=()
-    ensure_dependencies || return 1
+    ensure_dependencies create || return 1
     case "$kind" in
         dual) protocols=(vless hysteria2) ;;
         triple) protocols=(vless hysteria2 socks) ;;
@@ -558,6 +558,7 @@ interactive_add() {
     ( acquire_lock && ensure_singbox ) && ensure_service || return 1
     if ((need_quota)) || quota_enabled; then quota_enable_runtime || return 1; fi
     create_batch "$prefix" "$SERVER_ADDRESS" "$sni" "$port" "${args[@]}" || return 1
+    if [[ $(egress_addresses 2>/dev/null | wc -l) -ge 2 ]]; then ok '检测到多个 IPv4。主菜单 10 可分别指定每个节点的出口。'; fi
     feed_quick "$SERVER_ADDRESS" "$country" || warn '节点已创建。订阅未能完成，请在主菜单按 9 重试，无需重复创建节点。'
     return 0
 }
@@ -611,10 +612,183 @@ rotate_node_credential() (
     rm -f -- "$candidate" "$meta_candidate"; return "$result"
 )
 
+# A binding belongs to an inbound tag, never to a display name or port.
+# Only detach the exact triplet + outbound recorded for that node. "null"
+# as the patch strips all managed bindings for the backup comparison.
+egress_config() {
+    jq -ce --slurpfile meta "$2" --argjson patch "$3" '
+      def outbound($out;$ip): {type:"direct",tag:$out,inet4_bind_address:$ip};
+      def rules($t;$out): [
+        {inbound:[$t],ip_version:6,action:"reject"},
+        {inbound:[$t],action:"resolve",strategy:"ipv4_only"},
+        {inbound:[$t],action:"route",outbound:$out}];
+      def potentially_matches($t):
+        (.invert==true) or ((.inbound // []) | (if type=="array" then . else [.] end) |
+          (length==0 or index($t)!=null));
+      $meta[0].nodes as $nodes |
+      (if $patch==null then
+         ($nodes | with_entries(select(.value.egress_ipv4!=null) | .value=null))
+       else $patch end) as $changes |
+      reduce ($changes|keys[]) as $t (.;
+        if ($t|test("^pnm-(vless|vmess|shadowsocks|socks|hysteria2)-[0-9a-f]{16}$")) and
+           ($nodes[$t]|type=="object") and ([.inbounds[]? | select(.tag==$t)]|length)==1
+        then . else error("只能设置本工具创建的节点") end |
+        ("pnm-out-"+$t) as $out | $nodes[$t].egress_ipv4 as $old |
+        rules($t;$out) as $rules |
+        if $old!=null then
+          if ([.outbounds[]? | select(.tag==$out)] != [outbound($out;$old)]) or
+             ([.route.rules[]? | select(. as $r | $rules|index($r)!=null)] != $rules) or
+             .outbounds[0].tag==$out
+          then error("节点的出口配置被外部修改，已保留原配置") else . end |
+          .outbounds |= map(select(.tag!=$out)) | .route.rules -= $rules |
+          if .route.rules==[] then del(.route.rules) else . end |
+          if .route=={} then del(.route) else . end
+        else . end |
+        if any(..|strings; .==$out) then error("出口标识已被其他配置使用") else . end |
+        if $changes[$t]==null then .
+        elif (.outbounds // [] | length)==0 then error("缺少原默认出口，未改动其他节点的路由")
+        elif any(.route.rules[]?; . as $r | ($rules|index($r))!=null)
+          then error("检测到同名路由规则，已保留原配置")
+        elif any(.route.rules[]?; .action!="reject" and potentially_matches($t))
+          then error("该节点可能匹配已有的自定义路由，请先核对规则")
+        else .outbounds += [outbound($out;$changes[$t])] |
+             .route.rules = ((.route.rules // []) + $rules)
+        end)' "$1"
+}
+
+# Include cloud private IPs: the provider may map them 1:1 to public IPs.
+egress_addresses() {
+    ip -o -4 address show scope global | awk '
+      $3=="inet" && $2!="lo" && $0!~/ (tentative|dadfailed)( |$)/ {
+        split($4,a,"/"); if (!seen[a[1]]++) print a[1]
+      }'
+}
+
+egress_probe() {
+    local result
+    _links_valid_ipv4 "$1" || return 1
+    result=$(curl -q -4fsS --noproxy '*' --interface "$1" --connect-timeout 3 --max-time 5 \
+        --max-filesize 64 https://api.ipify.org 2>/dev/null) || return 1
+    _links_valid_ipv4 "$result" && geo_public_ip "$result" || return 1
+    printf '%s\n' "$result"
+}
+
+# Never depend on a network request for removing a stale binding.
+egress_check_local() {
+    local requested=$1 addresses addr
+    [[ -n "$requested" ]] || return 0
+    addresses=$(egress_addresses) || { err '读取网卡地址失败。'; return 1; }
+    while IFS= read -r addr; do
+        _links_valid_ipv4 "$addr" && grep -Fxq -- "$addr" <<<"$addresses" || {
+            err "本机没有可用地址 $addr，请检查云平台和网卡配置。"; return 1;
+        }
+    done <<<"$requested"
+}
+
+save_egress() (
+    local original=$1 metadata=$2 patch=$3 current meta requested stage
+    acquire_lock || return 1
+    current=$(read_current_config) && meta=$(read_metadata) || return 1
+    [[ "$current" == "$original" && "$meta" == "$metadata" ]] || {
+        err '选择期间节点或配置已变化，请重新选择。'; return 1;
+    }
+    requested=$(jq -er 'if type=="object" and length>0 and all(.[]; .==null or (type=="string" and test("^[0-9.]+$")))
+        then [.[] | strings] | unique | join("\n") else error("出口选择无效") end' <<<"$patch") || return 1
+    egress_check_local "$requested" || return 1
+    stage=$(mktemp -d "$STATE_DIR/egress.XXXXXXXX") || return 1
+    trap 'rm -f -- "$stage/config" "$stage/meta"; rmdir -- "$stage" 2>/dev/null || true' EXIT
+    egress_config "$CONFIG_FILE" "$META_FILE" "$patch" > "$stage/config" || return 1
+    jq -e --argjson patch "$patch" '
+        reduce ($patch|keys[]) as $t (.;
+          if $patch[$t]==null then del(.nodes[$t].egress_ipv4)
+          else .nodes[$t].egress_ipv4=$patch[$t] end)' "$META_FILE" > "$stage/meta" || return 1
+    apply_candidate "$stage/config" "$stage/meta"
+)
+
+interactive_egress() (
+    local config meta patch='{}' numbers index tag old addr answer target i list='' public seen=' ' confirm
+    local -a selected=() addresses=() results=()
+    ensure_dependencies || return 1
+    config=$(read_current_config) && meta=$(read_metadata) || return 1
+    show_node_rows "$config" "$meta" || return 1
+    if ! jq -e '.nodes|length>0' <<<"$meta" >/dev/null; then
+        warn '请先用主菜单 1 或 8 新增节点。'; return 0
+    fi
+    ok '同一节点的直连和中转共用出口。切换不改入口、名称、端口、密码或订阅地址。'
+    prompt_read '输入节点编号（可用空格分隔，例如 1 2，回车返回）：' numbers || return 0
+    [[ -n "$numbers" ]] || return 0
+    read -ra selected <<<"$numbers" || return 1
+    (( ${#selected[@]} )) || return 0
+    for index in "${selected[@]}"; do
+        [[ "$index" =~ ^[1-9][0-9]{0,7}$ && "$seen" != *" $index "* ]] &&
+            jq -e --argjson n "$index" --argjson meta "$meta" '
+              .inbounds[$n-1].tag as $t | ($t!=null and $meta.nodes[$t]!=null)' <<<"$config" >/dev/null || {
+            err '请填写不重复的本工具节点编号，旧节点只读。'; return 1;
+        }
+        seen+="$index "
+    done
+    list=$(egress_addresses) || warn '读取网卡失败，仍可恢复默认出口。'
+    ok '正在用各本机 IPv4 向 api.ipify.org 查询公网出口…'
+    printf '出口编号\t本机 IPv4 → 测到的公网 IPv4\n0\t系统默认（解除绑定）\n'
+    seen=' '
+    while IFS= read -r addr; do
+        _links_valid_ipv4 "$addr" || continue
+        i=${#addresses[@]}
+        addresses+=("$addr")
+        if ((i>=8)); then public=待选中后检测
+        elif public=$(egress_probe "$addr"); then
+            if [[ "$seen" == *" $public "* ]]; then
+                warn "多个地址共用公网 IP $public。要分开出口，请先检查云平台的公网 IP 映射。"
+            fi
+            seen+="$public "
+        else public=检测失败; fi
+        results+=("$public")
+        printf '%s\t%s → %s\n' "$((i+1))" "$addr" "$public"
+    done <<<"$list"
+    if (( ${#addresses[@]}<2 )); then
+        warn '检测到的本机 IPv4 不足两个。请先在云平台和网卡配置第二个地址。'
+    fi
+    ok '指定出口后只访问 IPv4 目标。仅支持 IPv6 的网站将无法访问。'
+    for index in "${selected[@]}"; do
+        tag=$(jq -er --argjson n "$index" '.inbounds[$n-1].tag' <<<"$config") || return 1
+        old=$(jq -r --arg t "$tag" '.nodes[$t].egress_ipv4 // ""' <<<"$meta") || return 1
+        prompt_read "节点 $index（当前 ${old:-默认}）的出口编号 [回车保持]：" answer || return 1
+        [[ -n "$answer" ]] || continue
+        [[ "$answer" =~ ^(0|[1-9][0-9]{0,7})$ ]] && ((answer<=${#addresses[@]})) || {
+            err '出口编号无效，本次未修改。'; return 1;
+        }
+        target=''; public='系统默认'
+        if ((answer)); then
+            i=$((answer-1)); target=${addresses[i]}; public=${results[i]}
+            if [[ "$public" == 待选中后检测 ]]; then
+                if public=$(egress_probe "$target"); then
+                    if [[ "$seen" == *" $public "* ]]; then
+                        warn "多个地址共用公网 IP $public。要分开出口，请先检查云平台的公网 IP 映射。"
+                    fi
+                    seen+="$public "
+                else public=检测失败; fi
+                results[i]=$public
+            fi
+            [[ "$public" != 检测失败 ]] || { err "未能从 $target 检测公网出口，请检查该地址的路由和 DNS 后重试。"; return 1; }
+        fi
+        [[ "$target" != "$old" ]] || continue
+        ok "节点 $index → ${target:-默认}（$public）"
+        patch=$(jq -c --arg t "$tag" --arg ip "$target" '.[$t]=(if $ip=="" then null else $ip end)' <<<"$patch") || return 1
+    done
+    [[ "$patch" != '{}' ]] || { ok '出口保持原样。'; return 0; }
+    prompt_read '确认应用以上出口并重启 sing-box？[y/N]：' confirm || return 1
+    case "${confirm,,}" in y|yes) ;; *) ok '已取消。'; return 0 ;; esac
+    ensure_singbox && ensure_service || return 1
+    if quota_enabled; then quota_enable_runtime || return 1; fi
+    save_egress "$config" "$meta" "$patch" || return 1
+    ok '出口已更新。客户端重新连接后可分别访问 https://api.ipify.org 核对，无需重新导入。'
+)
+
 delete_node_data() (
     local tag="$1" candidate meta_candidate config metadata
     acquire_lock && require_managed_node "$tag" || return 1
-    config=$(read_current_config) && metadata=$(read_metadata) || return 1
+    metadata=$(read_metadata) || return 1
+    config=$(egress_config "$CONFIG_FILE" "$META_FILE" "$(jq -cn --arg t "$tag" '{($t):null}')") || return 1
     candidate=$(mktemp "$STATE_DIR/config.XXXXXX") || return 1
     meta_candidate=$(mktemp "$STATE_DIR/meta.XXXXXX") || { rm -f -- "$candidate"; return 1; }
     jq --arg tag "$tag" '
@@ -628,7 +802,7 @@ delete_node_data() (
 
 # List and select against the same snapshot. A menu number is never a node ID.
 show_node_rows() {
-    printf '编号\t名称\t协议\t端口\t来源\n'
+    printf '编号\t名称\t协议\t端口\t来源\t本机出口 IPv4\n'
     jq -r --argjson meta "$2" '(.inbounds // []) | to_entries[] | .key as $i | .value as $n |
       ($n.tag // "") as $tag |
       (if $tag=="" then null else $meta.nodes[$tag] end) as $m |
@@ -636,7 +810,7 @@ show_node_rows() {
        $n.type,($n.listen_port // "—"),(if $m==null then "原有配置/只读"
          elif (($m.relays // [])|length)>0 then "本工具 / 中转 " + (($m.relays|length)|tostring) +
              (if $m.hide_direct then " / 订阅隐藏直连" else "" end)
-         else "本工具" end)] | @tsv' <<<"$1"
+         else "本工具" end), (if $m==null then "—" else ($m.egress_ipv4 // "默认") end)] | @tsv' <<<"$1"
 }
 
 list_nodes() {
@@ -686,11 +860,130 @@ detect_arch() {
     esac
 }
 
+# DNS probes must work on minimal Debian before curl/jq or the packages exist.
+# A single blocked hostname does not justify rewriting the system resolver.
+dns_check() {
+    local host hits=0
+    if ! command -v getent >/dev/null || ! command -v timeout >/dev/null; then
+        warn '缺少 getent 或 timeout，无法检测 DNS，保留原设置。'
+        return 3
+    fi
+    for host in raw.githubusercontent.com deb.debian.org "$DEFAULT_SNI"; do
+        if timeout 5 getent ahosts "$host" >/dev/null 2>&1; then
+            hits=$((hits+1))
+        else
+            warn "未能解析 $host"
+        fi
+    done
+    if ((hits == 3)); then ok 'DNS 检查通过。'; return 0; fi
+    if ((hits)); then warn '部分域名无法解析，请检查相关服务是否可用。DNS 设置保持不变。'; return 2; fi
+    return 1
+}
+
+# Stage next to resolv.conf, keep a private backup and preserve resolver options.
+# Restore only our own replacement on failed verification or interruption.
+dns_replace_file() (
+    local file=$1 dir=$2 backup stage committed=0
+    umask 077
+    [[ -f "$file" && ! -L "$file" && -d "$dir" && ! -L "$dir" ]] || return 1
+    backup="$dir/resolv.conf"
+    [[ ! -e "$backup" && ! -L "$backup" ]] || return 1
+    cp -p -- "$file" "$backup" || return 1
+    stage=$(mktemp "${file%/*}/.pnm-resolver.XXXXXXXX") || return 1
+    trap 'if (( !committed )) && [[ ! -L "$file" && "$dir/candidate" -ef "$file" ]]; then
+              if cp -p -- "$backup" "$stage" && mv -fT -- "$stage" "$file"; then
+                  warn "验证未通过，已恢复原 DNS。"
+              else
+                  err "自动恢复失败，请用备份 $backup 恢复。"
+              fi
+          fi
+          rm -f -- "$stage" "$dir/candidate"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    cp -p -- "$backup" "$stage" && {
+        printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" &&
+            sed "/^[[:space:]]*nameserver[[:space:]]/d" "$backup"
+    } > "$stage" || return 1
+    [[ ! -L "$file" ]] && cmp -s -- "$file" "$backup" || { err 'DNS 文件已变化，取消修复。'; return 1; }
+    ln -- "$stage" "$dir/candidate" && mv -fT -- "$stage" "$file" || return 1
+    dns_check || return 1
+    committed=1
+    ok "DNS 已修复。原文件备份在 $backup。若由 DHCP 或云平台管理，续租或重启可能重置设置。"
+)
+
+# Never replace a systemd-resolved stub. Touch just the selected link's DNS
+# servers, leaving search domains and all other interface settings intact.
+dns_resolved_link() (
+    local dev=$1 dir=$2 line saved committed=0
+    local -a old=()
+    export LC_ALL=C
+    line=$(resolvectl --no-pager dns "$dev") || return 1
+    [[ "$line" == "Link "*" ($dev):"* && "$line" != *$'\n'* ]] || { err '无法确认网卡原有 DNS。'; return 1; }
+    saved=${line#*:}
+    read -ra old <<<"$saved" || return 1
+    (( ${#old[@]} )) || old=('')
+    printf '%s\n' "$line" > "$dir/link.txt" || return 1
+    trap 'if (( !committed )); then
+              if resolvectl dns "$dev" "${old[@]}"; then
+                  warn "已恢复 $dev 原来的 DNS 设置。"
+              else
+                  err "恢复失败，请核对 $dir/link.txt"
+              fi
+          fi' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    resolvectl dns "$dev" 1.1.1.1 8.8.8.8 && dns_check || return 1
+    committed=1
+    ok "已临时修复 $dev 的 DNS，原设置保存在 $dir/link.txt。网络重连或重启可能重置设置。"
+)
+
+dns_tool() (
+    local rc=0 file=/etc/resolv.conf target reply dir dev method
+    umask 077
+    ok '正在检查 DNS…'
+    dns_check || rc=$?
+    case $rc in
+        0|2) return 0 ;;
+        3) [[ "${1:-}" == preflight ]]; return $? ;;
+    esac
+    err '三个域名均解析失败。可能是 DNS 不可用，也可能是服务器网络异常。'
+    [[ ! -r "$file" ]] || awk '$1=="nameserver" {print "当前 DNS " $2}' "$file" >&2
+    if command -v ip >/dev/null; then
+        dev=$(ip -4 route get 1.1.1.1 2>/dev/null | awk 'NR==1{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1);exit}}') || dev=''
+    else
+        dev=$(awk '$2=="00000000" && $8=="00000000"{print $1; exit}' /proc/net/route 2>/dev/null) || dev=''
+    fi
+    [[ -n "$dev" ]] || { err '找不到可用的 IPv4 路由，请先检查网络。DNS 未更改。'; return 1; }
+    target=$(readlink -f -- "$file") || return 1
+    if [[ -f "$file" && ! -L "$file" ]]; then
+        method=file
+        warn '将备份 /etc/resolv.conf 并更换 DNS。若由 DHCP 管理，重连时可能被重置。'
+    elif [[ "$target" == /run/systemd/resolve/stub-resolv.conf || "$target" == /run/systemd/resolve/resolv.conf ||
+            "$target" == /usr/lib/systemd/resolv.conf ]] && command -v resolvectl >/dev/null; then
+        method=resolved
+        [[ "$dev" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$ ]] || return 1
+        warn "将备份并临时修改 $dev 的 systemd-resolved DNS，保留系统文件链接。"
+    else
+        err 'DNS 文件由其他程序管理或不存在。请检查网络配置，本次未覆盖。'; return 1
+    fi
+    warn '将用 Cloudflare 1.1.1.1 和 Google 8.8.8.8 解析域名，可能影响内网域名。验证失败会回退。'
+    prompt_read '确认修复这台服务器的 DNS？[y/N]：' reply || return 1
+    case "${reply,,}" in y|yes) ;; *) ok '已取消，未修改 DNS。'; return 1 ;; esac
+    dir=$(mktemp -d /etc/.pnm-dns-backup.XXXXXXXX) || return 1
+    if [[ "$method" == file ]]; then dns_replace_file "$file" "$dir"
+    else dns_resolved_link "$dev" "$dir"; fi
+)
+
+dns_preflight() {
+    dns_tool preflight || { err '操作暂停。请检查网络后在主菜单 6 → 7 重新检测。'; return 1; }
+}
+
 ensure_dependencies() {
     local missing=0 command_name
-    for command_name in curl jq tar openssl ss flock sha256sum base64; do
+    for command_name in curl jq tar openssl ip ss flock sha256sum base64; do
         command -v "$command_name" >/dev/null || missing=1
     done
+    if ((missing)) || [[ "${1:-}" == create ]]; then dns_preflight || return 1; fi
     ((missing == 0)) && return 0
     ok '安装本工具所需的系统依赖。'
     if command -v apt-get >/dev/null; then
@@ -707,7 +1000,7 @@ ensure_dependencies() {
     else
         err '请先手动安装 curl jq tar openssl iproute2 util-linux coreutils。'; return 1
     fi
-    for command_name in curl jq tar openssl ss flock sha256sum base64; do
+    for command_name in curl jq tar openssl ip ss flock sha256sum base64; do
         command -v "$command_name" >/dev/null || { err "依赖仍缺失：$command_name"; return 1; }
     done
 }
@@ -1674,6 +1967,7 @@ feed_publish() {
     if command -v nginx >/dev/null; then
         systemctl is-active --quiet nginx || { err '现有 Nginx 未运行。为保护其他站点，请先核对并启动 Nginx。'; return 1; }
     else
+        dns_preflight || return 1
         if command -v apt-get >/dev/null; then apt-get update && apt-get install -y nginx || return 1
         elif command -v dnf >/dev/null; then dnf install -y nginx || return 1
         else err '请先安装 Nginx。'; return 1; fi
@@ -2018,14 +2312,14 @@ interactive_relay() (
 
 # Skip a snapshot if it would replace unrelated inbounds, rules or outbounds.
 external_config() {
-    jq -cS --slurpfile meta "$2" '
+    egress_config "$1" "$2" null | jq -cS --slurpfile meta "$2" '
         $meta[0].nodes as $m |
         [.inbounds[]? | select(.type=="socks" and $m[.tag // ""]!=null) |
           {inbound:[.tag],network:"udp",action:"reject"}] as $managed |
         .inbounds = [.inbounds[]? | select($m[.tag // ""]==null)] |
         if .route.rules then .route.rules -= $managed else . end |
         if .route.rules==[] then del(.route.rules) else . end |
-        if .route=={} then del(.route) else . end' "$1"
+        if .route=={} then del(.route) else . end'
 }
 
 restore_backup() (
@@ -2047,6 +2341,8 @@ restore_backup() (
     if ! quota_enabled && jq -e 'any(.nodes[]; .quota_bytes>0)' "$m" >/dev/null; then
         err '备份含流量限制，请先从流量管理启用服务。'; return 1
     fi
+    local bound
+    bound=$(jq -r '[.nodes[].egress_ipv4 | strings] | unique[]' "$m") && egress_check_local "$bound" || return 1
     render_subscriptions "$c" "$m" "$tmp" && apply_candidate "$c" "$m"
 )
 
@@ -2119,6 +2415,7 @@ ensure_quota_dependencies() {
     local nft_command="${NFT_BIN:-${PROXY_NFT_BIN:-nft}}" tables probe probe_table
     if ! command -v "$nft_command" >/dev/null; then
         [[ "$nft_command" == nft ]] || { err "指定的 nft 程序不存在：$nft_command"; return 1; }
+        dns_preflight || return 1
         ok '安装 nftables 流量额度依赖。'
         if command -v apt-get >/dev/null; then
             apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y nftables || return 1
@@ -2832,6 +3129,7 @@ show_service_status() {
 }
 
 manual_validate_restart() {
+    if [[ ! -x "$SB_BIN" ]]; then dns_preflight || return 1; fi
     ensure_dependencies && ensure_singbox && ensure_service || return 1
     [[ -f "$CONFIG_FILE" ]] || { err '尚无配置，请先新增节点。'; return 1; }
     if quota_enabled; then quota_enable_runtime || return 1; fi
@@ -3123,8 +3421,9 @@ service_menu() {
           '4) 卸载本工具（请先删除本工具节点）' \
           '5) 查看备份 / 恢复配置' \
           '6) 查看端口 / 按需放行 UFW' \
+          '7) 检测 / 修复 DNS（确认后修改）' \
           '0) 返回主菜单'
-        prompt_read '请选择 [0–6]：' option || return 0
+        prompt_read '请选择 [0–7]：' option || return 0
         case "$option" in
             1) show_service_status || warn '无法读取服务状态。' ;;
             2) manual_validate_restart || warn '检查或重启未成功。' ;;
@@ -3133,6 +3432,7 @@ service_menu() {
                [[ ${MANAGER_UNINSTALLED:-0} != 1 ]] || return 0 ;;
             5) interactive_restore || warn '未完成恢复。' ;;
             6) interactive_firewall || warn '未完成防火墙操作。' ;;
+            7) dns_tool || warn 'DNS 检测或修复未完成。' ;;
             0) return 0 ;;
             *) warn '请输入菜单中的编号。' ;;
         esac
@@ -3149,12 +3449,13 @@ main_menu() {
           '3) 导出单个节点链接（直连 / 中转）' \
           '4) 节点管理（改名 / IP 识别 / 中转）' \
           '5) 流量管理' \
-          '6) 服务与工具' \
+          '6) 服务与工具（含 DNS 检测 / 修复）' \
           '7) 订阅管理（Clash 卡片改名 / 自定义地址 / HTTPS / 本地导出）' \
           '8) 快速创建 VLESS + Hysteria2 + SOCKS5' \
           '9) 查看或生成 Clash Verge 和 v2rayN 订阅' \
+          '10) 分配出口 IP（按节点切换 / 检测公网 IPv4 / 恢复默认）' \
           '0) 退出'
-        prompt_read '请选择 [0–9]：' option || return 0
+        prompt_read '请选择 [0–10]：' option || return 0
         case "$option" in
             1) add_node_menu ;;
             2) ensure_dependencies && list_nodes || warn '无法读取节点列表。' ;;
@@ -3165,6 +3466,7 @@ main_menu() {
             7) subscription_menu ;;
             8) interactive_add triple || warn '本次操作未完成。' ;;
             9) ensure_dependencies && feed_quick ;;
+            10) interactive_egress || warn '出口设置未完成，请检查上方提示。' ;;
             0) return 0 ;;
             *) warn '请输入菜单中的编号。' ;;
         esac
@@ -3181,6 +3483,8 @@ main() {
               '新增节点回车按公网 IP 自动命名，Country.is 仅接收查询 IP。4 → 4 手动修改，4 → 5 预览后重新识别。' \
               '在线订阅首次导入 Clash Verge 时按 IP 显示国旗和名称，7 → 6 可改名，订阅链接不变。' \
               '4 → 6 添加中转，7 查看，8 删除，9 切换直连显示。中转机的端口转发需自行配置。' \
+              '主菜单 10 按节点绑定本机 IPv4，0 解除绑定。直连和中转共用出口，绑定后仅转发 IPv4 目标。' \
+              '安装时缺少 curl 会自动补装。新增节点前检查 DNS。6 → 7 单独检测，确认后修复，失败回退。' \
               '首次安装默认校验并安装 sing-box 1.14.9，设置 PROXY_SINGBOX_VERSION 可指定其他带发布摘要的版本。' \
               '配置 /etc/sing-box/config.json；名称记录 /etc/sing-box/node-manager/nodes.json。' \
               '已安装的 sing-box 不会自动升级；原始分片 conf 只保留，不重新合并。' \
@@ -3203,7 +3507,16 @@ main() {
         warn '检测到可能的旧版独立服务。它的 Hysteria 和订阅不会自动导入、停止或替换。'
     fi
     install_local_shortcut || { err 'menu 入口安装未完成，停止本次启动。'; return 1; }
-    feed_on_install
+    if [[ "${BASH_SOURCE[0]}" != "$MANAGER_PATH" ]]; then
+        # A downloaded copy can also be launched via wget or a local file.
+        # Keep the local menu usable if the network is down or repair is declined.
+        if command -v curl >/dev/null; then
+            dns_preflight && feed_on_install
+        else
+            ok "未找到 curl，将自动安装所需依赖。"
+            ensure_dependencies && feed_on_install
+        fi
+    fi
     main_menu
 }
 
