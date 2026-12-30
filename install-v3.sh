@@ -12,7 +12,7 @@ cat > "$temp/manager.sh" <<'PNM_EMBEDDED_V3_END' || exit 1
 # Customized from dabadabader/install: advertising removed; independent nodes.
 # Run on your own Linux server. Sourcing this file performs no installation.
 
-MANAGER_VERSION='3.3.0'
+MANAGER_VERSION='3.4.0'
 WORK_DIR="${PROXY_WORK_DIR:-/etc/sing-box}"
 CONFIG_FILE="${WORK_DIR}/config.json"
 STATE_DIR="${WORK_DIR}/node-manager"
@@ -428,6 +428,116 @@ automatic_node_name() {
 
 # Input: name prefix, server, SNI, first port, optional --auto-name, then protocol/limit pairs.
 # Validate and commit the whole batch in one restart. No partial batch on failure.
+# Secrets are read via stdin. Never put a node or bearer URL in an external
+# program's arguments, an online QR service, a web directory or a log file.
+qr_terminal() { [[ -t 1 ]]; }
+
+qr_prepare() {
+    qr_terminal || return 0
+    [[ ${QR_PREPARED:-0} == 0 ]] || return 0
+    QR_PREPARED=1
+    if command -v qrencode >/dev/null || /usr/bin/python3 -I -c 'import qrcode' 2>/dev/null; then return 0; fi
+    ok '正在安装本机二维码生成工具…'
+    (
+        umask 022
+        export DEBIAN_FRONTEND=noninteractive
+        if command -v apt-get >/dev/null; then
+            apt-get install -y --no-install-recommends python3-qrcode ||
+                { apt-get update && apt-get install -y --no-install-recommends qrencode; }
+        elif command -v dnf >/dev/null; then dnf install -y qrencode
+        elif command -v yum >/dev/null; then yum install -y qrencode
+        elif command -v apk >/dev/null; then apk add --no-cache libqrencode-tools
+        elif command -v pacman >/dev/null; then pacman -S --needed --noconfirm qrencode
+        else exit 1; fi
+    ) >&2 || warn '二维码工具未能安装。链接仍然可用，安装 qrencode 后重开 menu 即可。'
+    return 0
+}
+
+qr_render() {
+    if command -v qrencode >/dev/null; then
+        qrencode -t ANSIUTF8 -l L -m 4 -o -
+    else
+        /usr/bin/python3 -I -c '
+import sys, qrcode
+q=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L,border=4)
+q.add_data(sys.stdin.buffer.read(), optimize=0)
+q.make(fit=True)
+m=q.get_matrix()
+m.append([False]*len(m))
+for a,b in zip(m[::2],m[1::2]):
+    s="".join(" \u2580\u2584\u2588"[int(t)+2*int(u)] for t,u in zip(a,b))
+    sys.stdout.buffer.write(("\033[30;47m"+s+"\033[0m\n").encode("utf8"))
+' 2>/dev/null
+    fi
+}
+
+qr_draw() {
+    local label=$1 payload=$2
+    qr_terminal || return 0
+    [[ -n "$payload" && "$payload" != *[[:cntrl:]]* ]] || return 1
+    printf '\n%s\n' "$label"
+    if ! printf '%s' "$payload" | qr_render; then
+        warn '生成二维码失败，可直接复制链接，或安装 qrencode 后在主菜单 11 重试。'
+        return 1
+    fi
+    printf '\n'
+}
+
+# Keep v2rayN's textual socks5:// unchanged. Shadowrocket's socks:// format
+# wraps the complete user:password@server:port and carries the label separately.
+qr_payload() {
+    local uri=$1 body tag=''
+    case "$uri" in
+        socks5://*)
+            body=${uri#socks5://}
+            if [[ $body == *'#'* ]]; then tag=${body#*#}; body=${body%%#*}; fi
+            [[ $body == *:*@*:* && $body != *%* ]] || { printf '%s' "$uri"; return; }
+            body=$(printf '%s' "$body" | _links_base64) || return 1
+            printf 'socks://%s?remarks=%s' "$body" "$tag" ;;
+        vless://*|vmess://*|ss://*|hysteria2://*) printf '%s' "$uri" ;;
+        *) return 1 ;;
+    esac
+}
+
+qr_nodes() {
+    local uri payload kind index=0
+    qr_terminal || return 0
+    ok '小火箭单节点码（含凭据，请勿分享）。在应用内扫码导入，选中节点后开启连接。若图案折行，请加宽终端后在主菜单 11 重看。'
+    while IFS= read -r uri || [[ -n $uri ]]; do
+        [[ -n "$uri" ]] || continue
+        payload=$(qr_payload "$uri") || return 1
+        index=$((index+1)); kind=${uri%%:*}
+        qr_draw "单节点 $index · $kind" "$payload" || return 1
+    done
+    ((index>0))
+}
+
+qr_menu() (
+    local choice dir
+    ensure_dependencies || return 1
+    printf '\n%s\n' '小火箭扫码（二维码含凭据）' '1) 选一条节点（含中转）' \
+       '2) 当前订阅内的每条节点（离线生成）' '3) 整组 HTTPS 订阅码' '0) 返回'
+    prompt_read '请选择 [1]：' choice || return 0
+    case "${choice:-1}" in
+      1) interactive_show_link ;;
+      2)
+        feed_has_nodes || { warn '请先创建节点。'; return 1; }
+        qr_prepare
+        dir=$(mktemp -d "$STATE_DIR/qr.XXXXXXXX") || return 1
+        trap 'rm -f -- "$dir/sub.txt" "$dir/clash.yaml"; rmdir -- "$dir" 2>/dev/null || true' EXIT
+        ( acquire_lock && render_subscriptions "$CONFIG_FILE" "$META_FILE" "$dir" ) || return 1
+        jq -r '.proxies|to_entries[]|[.key+1,.value.name,.value.type,.value.port]|@tsv' "$dir/clash.yaml" || return 1
+        base64 -d < "$dir/sub.txt" | qr_nodes ;;
+      3)
+        if feed_present && feed_owned && [[ "$feed_scheme" == http ]]; then
+            warn '已保留旧 HTTP 站点。要使用 HTTPS，请先在 7 → 5 关闭旧发布，再按 9 重新发布。地址会改变。'; return 0
+        fi
+        feed_quick ;;
+      0) return 0 ;;
+      *) warn '未选择有效编号。' ;;
+    esac
+)
+
 create_batch() (
     local prefix=$1 server=$2 sni=$3 port=$4 name_mode=manual; shift 4
     if [[ ${1:-} == --auto-name ]]; then name_mode=auto; shift; fi
@@ -493,6 +603,7 @@ create_batch() (
     if ! apply_candidate "$stage/config.json" "$stage/meta.json"; then rm -f -- "$file"; return 1; fi
     ok "已创建 $total 条节点，下面的链接含密码，请妥善保存。"
     cat "$stage/links"
+    qr_nodes < "$stage/links" || warn '节点已创建，二维码可从主菜单 11 重看。'
     if mv -f -- "$stage/links" "$file"; then ok "本批链接保存在 $file"; else warn '链接已显示，保存失败。'; fi
     jq -r --argjson tags "$(printf '%s\n' "${tags[@]}" | jq -R . | jq -s .)" '
         .inbounds[] | select(.tag as $t | $tags|index($t)) |
@@ -553,13 +664,26 @@ interactive_add() {
         args+=("${protocols[i]}" "$quota")
     done
     printf '\n%s  %s  首端口 %s\n协议 %s\n' "$prefix" "$SERVER_ADDRESS" "$port" "${protocols[*]}"
-    prompt_read '确认创建并重启 sing-box？[Y/n]：' confirm || return 1
-    case "${confirm,,}" in ''|y|yes) ;; *) ok '已取消。'; return 0 ;; esac
+    local publish=existing
+    if feed_present; then
+        prompt_read '确认创建并重启 sing-box？[Y/n]：' confirm || return 1
+        case "${confirm,,}" in ''|y|yes) ;; *) ok '已取消。'; return 0 ;; esac
+    else
+        ipcert_offer
+        prompt_read '创建并重启 sing-box？[Y 创建并发布 HTTPS / L 只创建节点 / n 取消]：' confirm || return 1
+        case "${confirm,,}" in
+            ''|y|yes) publish=auto ;;
+            l) publish=local ;;
+            *) ok '已取消。'; return 0 ;;
+        esac
+    fi
+    qr_prepare
     ( acquire_lock && ensure_singbox ) && ensure_service || return 1
     if ((need_quota)) || quota_enabled; then quota_enable_runtime || return 1; fi
     create_batch "$prefix" "$SERVER_ADDRESS" "$sni" "$port" "${args[@]}" || return 1
     if [[ $(egress_addresses 2>/dev/null | wc -l) -ge 2 ]]; then ok '检测到多个 IPv4。主菜单 10 可分别指定每个节点的出口。'; fi
-    feed_quick "$SERVER_ADDRESS" "$country" || warn '节点已创建。订阅未能完成，请在主菜单按 9 重试，无需重复创建节点。'
+    if [[ "$publish" == local ]]; then ok '未开启在线发布。单节点二维码可用，按 9 可发布 HTTPS。' ; return 0; fi
+    feed_quick "$SERVER_ADDRESS" "$country" "$publish" || warn '节点已创建。订阅未能完成，请在主菜单按 9 重试，无需重复创建节点。'
     return 0
 }
 
@@ -1804,6 +1928,13 @@ feed_urls() {
     fi
     warn "订阅端口 TCP $feed_port。请核对云安全组和本机防火墙。"
     warn '链接包含所有受管节点的凭据，请勿公开。以后新增节点只需刷新客户端订阅。主菜单按 9 可再次查看。'
+    if [[ "$feed_scheme" == https && ${suppress_qr:-0} == 0 ]]; then
+        qr_draw '小火箭 · 整组 HTTPS 订阅码（应用内扫码，或复制上方 sub.txt 链接）。单节点直连请按 11。' "$base/sub.txt" ||
+            warn '订阅链接有效，可复制 sub.txt 导入。'
+    elif [[ "$feed_scheme" == http ]]; then
+        warn '这是已有 HTTP 订阅，地址保持原样。需改 HTTPS 可在 7 → 5 关闭后按 9 重新发布，旧链接将失效。'
+    fi
+    return 0
 }
 
 reload_feed() {
@@ -1877,8 +2008,23 @@ feed_clear_files() {
 }
 
 feed_disable() (
-    acquire_lock && feed_owned || { err '无法确认发布配置归属，未删除。'; return 1; }
-    local saved
+    acquire_lock || return 1
+    if ! feed_present && [[ -f "$IP_CA/cleanup" && ! -L "$IP_CA" && ! -L "$IP_CA/cleanup" ]]; then
+        exec 8>"$IP_CA/operation.lock" && flock -n 8 || return 1
+        ipcert_cleanup && ok '已完成证书任务清理。'
+        return $?
+    fi
+    feed_owned || { err '无法确认发布配置归属，未删除。'; return 1; }
+    local saved managed_ip=''
+    if ipcert_owned "$feed_host" "$feed_cert" "$feed_key"; then
+        managed_ip=$feed_host
+        if [[ -d "$IP_CA" && ! -L "$IP_CA" && -f "$IP_CA/managed-v1" && ! -L "$IP_CA/cleanup" ]]; then
+            exec 8>"$IP_CA/operation.lock" && flock -n 8 || { err '证书任务运行中，请稍后关闭。' ; return 1; }
+            printf '%s\n' "$managed_ip" > "$IP_CA/cleanup" || return 1
+        else
+            err '证书管理目录缺失或已更改，未关闭。'; return 1
+        fi
+    fi
     saved=$(mktemp "$STATE_DIR/nginx-saved.XXXXXXXX") || return 1
     cp -- "$FEED_CONF" "$saved" && rm -- "$FEED_CONF" || return 1
     if ! reload_feed; then
@@ -1886,8 +2032,340 @@ feed_disable() (
         return 1
     fi
     rm -f -- "$FEED_STATE" "$saved" && feed_clear_files || return 1
+    if [[ -n "$managed_ip" ]]; then
+        ipcert_cleanup || { warn '已关闭订阅。请核对续期任务后在 7 → 5 重新清理。'; return 1; }
+    fi
     ok '已关闭本工具的订阅站点。已导出的节点凭据仍有效，若泄露请另行改密。'
 )
+
+# One dedicated Certbot lineage per subscription IP. Separate paths prevent a
+# distro-wide renew job or an older hand-installed pnm-sub site from taking over.
+IP_CA=/var/lib/pnm-ip-cert
+IP_WEB=/var/www/pnm-ip-cert
+IP_CONF=/etc/nginx/conf.d/pnm-ip-cert.conf
+IP_UNIT=/etc/systemd/system/pnm-ip-cert
+IP_TIMER=pnm-ip-cert.timer
+IP_CB="$IP_CA/venv/bin/certbot"
+
+ipcert_valid_ip() { _links_valid_ipv4 "$1" && geo_public_ip "$1"; }
+
+ipcert_choose() {
+    local wanted=${1:-} local_ips detected
+    local_ips=$(egress_addresses 2>/dev/null) || local_ips=''
+    if ipcert_valid_ip "$wanted" && grep -Fxq -- "$wanted" <<<"$local_ips"; then
+        printf '%s\n' "$wanted"; return 0
+    fi
+    detected=$(detect_public_address) && ipcert_valid_ip "$detected" || return 1
+    # NAT hosts can publish using the detected public address. A node
+    # hostname (possibly behind a CDN) is never used as an IP certificate.
+    printf '%s\n' "$detected"
+}
+
+ipcert_nginx() {
+    cat <<SITE
+# Managed by proxy-node-manager: ACME HTTP-01 only.
+server {
+    listen 80;
+    server_name $1;
+    access_log off;
+    location ^~ /.well-known/acme-challenge/ {
+        root $IP_WEB;
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+    location / { return 404; }
+}
+SITE
+}
+
+ipcert_service() {
+    cat <<UNIT
+[Unit]
+Description=Renew the proxy-node-manager subscription IP certificate
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0022
+ExecStart=/bin/bash $MANAGER_PATH --renew-ip-cert
+TimeoutStartSec=900
+UNIT
+}
+
+ipcert_timer() {
+    cat <<'TIMER'
+[Unit]
+Description=Check the subscription certificate every six hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:15:00
+RandomizedDelaySec=900
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+TIMER
+}
+
+# Refuse foreign files, including edited units, symlinks and service overrides.
+ipcert_same() {
+    local path=$1; shift
+    [[ -f "$path" && ! -L "$path" ]] && cmp -s -- "$path" <("$@")
+}
+
+ipcert_put() (
+    local path=$1 stage; shift
+    if [[ -e "$path" || -L "$path" ]]; then
+        ipcert_same "$path" "$@" || { err "保留已有文件，未覆盖 $path"; return 1; }
+        return 0
+    fi
+    stage=$(mktemp "${path%/*}/.pnm-ip.XXXXXXXX") || return 1
+    trap 'rm -f -- "$stage"' EXIT
+    "$@" > "$stage" && chmod 644 "$stage" && ln -T -- "$stage" "$path"
+)
+
+ipcert_owned() {
+    ipcert_valid_ip "$1" && [[ "$2" == "$IP_CA/config/live/pnm-$1/fullchain.pem" &&
+        "$3" == "$IP_CA/config/live/pnm-$1/privkey.pem" ]]
+}
+
+ipcert_paths_safe() {
+    local file
+    for file in "$IP_CA" "$IP_CA/venv" "$IP_WEB" "$IP_WEB/.well-known" "$IP_WEB/.well-known/acme-challenge" \
+            /etc/nginx/conf.d /var/www; do
+        [[ ! -L "$file" ]] || { err "拒绝使用符号链接 $file"; return 1; }
+    done
+    if [[ -e "$IP_CA" ]]; then
+        [[ -d "$IP_CA" && -O "$IP_CA" && -f "$IP_CA/managed-v1" && ! -L "$IP_CA/managed-v1" ]] || {
+            err "证书目录不属于此工具，已保留 $IP_CA"; return 1;
+        }
+    else
+        mkdir -m 700 -- "$IP_CA" && : > "$IP_CA/managed-v1" || return 1
+    fi
+    [[ -O "$IP_CA" ]] && chmod 700 "$IP_CA"
+}
+
+ipcert_install() (
+    umask 022
+    export DEBIAN_FRONTEND=noninteractive
+    local -a deps=()
+    if command -v nginx >/dev/null; then
+        systemctl is-active --quiet nginx || { err 'Nginx 已安装但未运行，请先核对原站点。'; return 1; }
+        nginx -t || return 1
+    else
+        if ss -H -lnt 'sport = :80' | grep -q .; then
+            err 'TCP 80 已有其他服务，保留原服务。可在 7 → 2 使用自有证书。'; return 1
+        fi
+        deps+=(nginx)
+    fi
+    if [[ ! -x "$IP_CB" ]]; then deps+=(python3 python3-venv ca-certificates); fi
+    if ((${#deps[@]})); then
+        command -v apt-get >/dev/null || { err '自动安装 Certbot 环境支持 Debian / Ubuntu。其他系统可用 7 → 2 的自有证书模式。'; return 1; }
+        dns_preflight && apt-get update && apt-get install -y --no-install-recommends "${deps[@]}" || return 1
+    fi
+    if [[ ! -x "$IP_CB" ]]; then
+        python3 -I -m venv "$IP_CA/venv" &&
+        "$IP_CA/venv/bin/python" -I -m pip --isolated --disable-pip-version-check install \
+             --index-url https://pypi.org/simple --only-binary=:all: 'certbot>=5.4,<7' || return 1
+    fi
+    "$IP_CB" --version || return 1
+    if [[ " ${deps[*]} " == *" nginx "* ]]; then systemctl enable --now nginx.service; fi
+)
+
+ipcert_probe() (
+    local host=$1 dir="$IP_WEB/.well-known/acme-challenge" f got nonce
+    nonce=$(random_hex 16) && f=$(mktemp "$dir/pnm-XXXXXXXX") || return 1
+    trap 'rm -f -- "$f"' EXIT
+    printf '%s' "$nonce" > "$f" && chmod 644 "$f" || return 1
+    got=$(curl -q -4fsS --max-time 6 --max-filesize 128 --noproxy '*' --connect-to "$host:80:127.0.0.1:80" \
+        "http://$host/.well-known/acme-challenge/${f##*/}") && [[ "$got" == "$nonce" ]]
+)
+
+ipcert_cb() (
+    # HTTP-01 tokens must be readable by the Nginx worker. Certbot protects
+    # private keys separately, under our root-only directory.
+    umask 022
+    "$IP_CB" "$@" --config-dir "$IP_CA/config" --work-dir "$IP_CA/work" --logs-dir "$IP_CA/logs" --non-interactive
+)
+
+ipcert_verify() {
+    local host=$1 live=$2
+    [[ -s "$live/privkey.pem" && -s "$live/fullchain.pem" ]] &&
+        openssl x509 -noout -checkend 3600 -in "$live/cert.pem" >/dev/null &&
+        openssl verify -purpose sslserver -verify_ip "$host" -untrusted "$live/chain.pem" "$live/cert.pem" >/dev/null
+}
+
+ipcert_served() {
+    local expected actual pem
+    expected=$(openssl x509 -noout -fingerprint -sha256 -in "$feed_cert") || return 1
+    pem=$(timeout 7 openssl s_client -noservername -connect "127.0.0.1:$feed_port" </dev/null 2>/dev/null) || return 1
+    actual=$(openssl x509 -noout -fingerprint -sha256 <<<"$pem") || return 1
+    [[ -n "$expected" && "$expected" == "$actual" ]]
+}
+
+# Run by the manager's dedicated systemd timer. A failed Nginx reload must be
+# retried even if Certbot already advanced the live symlinks last time.
+ipcert_renew() (
+    umask 077
+    [[ -f "$IP_CA/managed-v1" && ! -L "$IP_CA" ]] || return 1
+    exec 8>"$IP_CA/operation.lock" && flock -w 60 8 || return 1
+    feed_owned && [[ $feed_scheme == https ]] && ipcert_owned "$feed_host" "$feed_cert" "$feed_key" || {
+        err '未检测到本工具的自动 HTTPS 订阅，已跳过续期。'; return 1;
+    }
+    ipcert_same "$IP_CONF" ipcert_nginx "$feed_host" && ipcert_probe "$feed_host" || {
+        err '证书验证站点已改变或 TCP 80 不可用，停止续期。'; return 1;
+    }
+    ipcert_cb renew --cert-name "pnm-$feed_host" --quiet --no-random-sleep-on-renew || return 1
+    ipcert_verify "$feed_host" "${feed_cert%/*}" || return 1
+    local digest
+    digest=$(sha256sum "$feed_cert") || return 1
+    if [[ ! -f "$IP_CA/loaded.sha256" || "$(cat "$IP_CA/loaded.sha256")" != "$digest" ]] || ! ipcert_served; then
+        reload_feed && sleep 1 && ipcert_served && feed_probe || return 1
+        printf '%s\n' "$digest" > "$IP_CA/loaded.sha256" || return 1
+    fi
+)
+
+# Only retire files which exactly match our own templates. Leave the isolated
+# lineage in place for reactivation, so a re-publish does not force issuance.
+ipcert_cleanup() {
+    local addr
+    read -r addr < "$IP_CA/cleanup" && ipcert_valid_ip "$addr" &&
+        ipcert_retire "$addr" && rm -f -- "$IP_CA/cleanup"
+}
+
+ipcert_unit_owned() {
+    local unit=$1 path extra
+    path=$(systemctl show "${unit##*/}" -p FragmentPath --value) &&
+    extra=$(systemctl show "${unit##*/}" -p DropInPaths --value) &&
+    [[ "$path" == "$unit" && -z "$extra" ]]
+}
+
+ipcert_retire() {
+    local ip=$1
+    if ipcert_same "$IP_UNIT.timer" ipcert_timer && ipcert_same "$IP_UNIT.service" ipcert_service; then
+        ipcert_unit_owned "$IP_UNIT.timer" && ipcert_unit_owned "$IP_UNIT.service" || {
+            err '发现外部 systemd 覆盖设置，保留续期任务。'; return 1;
+        }
+        systemctl disable --now "$IP_TIMER" || return 1
+        rm -f -- "$IP_UNIT.timer" "$IP_UNIT.service" && systemctl daemon-reload || return 1
+    elif [[ -e "$IP_UNIT.timer" || -e "$IP_UNIT.service" ]]; then
+        warn '续期单元有外部改动，已保留，请核对 pnm-ip-cert.timer。'
+        return 1
+    fi
+    if ipcert_same "$IP_CONF" ipcert_nginx "$ip"; then
+        rm -f -- "$IP_CONF" && reload_feed || return 1
+    elif [[ -e "$IP_CONF" ]]; then
+        warn 'TCP 80 验证站点已经修改，已保留。'
+    fi
+}
+
+ipcert_activate() (
+    local ip=$1 port=$2 hint=${3:-} title live pending=1 new_conf=0 new_service=0 new_timer=0
+    local legacy=/etc/letsencrypt/live/pnm-sub
+    umask 077
+    ipcert_valid_ip "$ip" && valid_port "$port" && feed_has_nodes && ! feed_present && ! port_in_use "$port" || return 1
+    [[ "$(service_backend)" == systemd && "$MANAGER_PATH" == /usr/local/lib/proxy-node-manager/manager.sh &&
+       "$WORK_DIR" == /etc/sing-box && -f "$MANAGER_PATH" && ! -L "$MANAGER_PATH" ]] || {
+        err '自动续期需要标准安装路径和 systemd。自定义路径请在 7 → 2 使用自有证书。'; return 1;
+    }
+    ipcert_paths_safe || return 1
+    exec 8>"$IP_CA/operation.lock" && flock -n 8 || { err '其他证书任务正在运行，请稍后重试。'; return 1; }
+    ! feed_present || return 1
+    title=$(feed_default_title "$ip" "$hint") || return 1
+    if [[ -e "$IP_CA/cleanup" ]]; then err '上次关闭未完成，请先在 7 → 5 重试清理。'; return 1; fi
+    if ipcert_verify "$ip" "$legacy" 2>/dev/null && systemctl is-active --quiet pnm-cert-renew.timer; then
+        systemctl is-enabled --quiet pnm-cert-renew.timer || { err '原有续期任务未设开机启用，请先核对。'; return 1; }
+        ok '复用既有 IP 证书和原续期任务。'
+        feed_activate https "$ip" "$port" "$legacy/fullchain.pem" "$legacy/privkey.pem" "$title"
+        return $?
+    fi
+    live="$IP_CA/config/live/pnm-$ip"
+    local path
+    for path in "$IP_UNIT.timer" "$IP_UNIT.service"; do
+        if [[ -e "$path" || -L "$path" || -e "$path.d" ]] ||
+           systemctl cat "${path##*/}" >/dev/null 2>&1; then
+            err "发现同名系统单元，未覆盖 $path。请先核对。"; return 1
+        fi
+    done
+    [[ ! -e "$IP_CONF" && ! -L "$IP_CONF" ]] || { err "已有 $IP_CONF，未覆盖。"; return 1; }
+    ipcert_install || { err '安装 Nginx 或 Certbot 失败。'; return 1; }
+    [[ -d /etc/nginx/conf.d && ! -L /etc/nginx/conf.d ]] || return 1
+    if ! nginx -T 2>/dev/null | awk -v ip="$ip" '
+        $1=="server_name" { for(i=2;i<=NF;i++){sub(/;$/,"",$i);if($i==ip) found=1} }
+        END{exit found?1:0}'; then
+        err 'Nginx 已配置相同 IP 的站点或无法读取配置，请使用 7 → 2 的自有证书模式。'; return 1
+    fi
+    ( umask 022; mkdir -p "$IP_WEB/.well-known/acme-challenge" ) || return 1
+    for path in "$IP_WEB" "$IP_WEB/.well-known" "$IP_WEB/.well-known/acme-challenge"; do
+        [[ -d "$path" && ! -L "$path" && -O "$path" && "$(stat -c %a "$path")" == 755 ]] || {
+            err "请核对证书验证目录的归属和 755 权限，保留原设置 $path"; return 1;
+        }
+    done
+    trap 'if ((pending)); then
+              if ((new_timer)) && ipcert_same "$IP_UNIT.timer" ipcert_timer; then
+                  systemctl disable --now "$IP_TIMER" >/dev/null 2>&1 || true
+                  rm -f -- "$IP_UNIT.timer"
+              fi
+              if ((new_service)) && ipcert_same "$IP_UNIT.service" ipcert_service; then rm -f -- "$IP_UNIT.service"; fi
+              if ((new_timer || new_service)); then systemctl daemon-reload || true; fi
+              if ((new_conf)) && ipcert_same "$IP_CONF" ipcert_nginx "$ip"; then
+                  rm -f -- "$IP_CONF" && reload_feed || warn "请核对 Nginx 验证站点。"
+              fi
+          fi' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    ipcert_put "$IP_CONF" ipcert_nginx "$ip" || return 1
+    new_conf=1
+    reload_feed && sleep 1 && ipcert_probe "$ip" || {
+        err '本机 HTTP-01 验证失败，请核对 Nginx 的 80 端口站点。'; return 1;
+    }
+    ok "正在为 $ip 申请或复用 Let's Encrypt 短期 IP 证书…"
+    ipcert_cb certonly --agree-tos --register-unsafely-without-email --webroot --webroot-path "$IP_WEB" \
+        --preferred-profile shortlived --ip-address "$ip" --cert-name "pnm-$ip" --key-type ecdsa \
+        --keep-until-expiring && ipcert_verify "$ip" "$live" || {
+        err 'IP 证书签发或校验失败。请核对公网 IPv4、TCP 80 安全组和系统时间，修复后按 9 重试。'; return 1;
+    }
+    ipcert_put "$IP_UNIT.service" ipcert_service || return 1
+    new_service=1
+    ipcert_put "$IP_UNIT.timer" ipcert_timer || return 1
+    new_timer=1
+    systemctl daemon-reload && ipcert_unit_owned "$IP_UNIT.timer" && ipcert_unit_owned "$IP_UNIT.service" &&
+        systemctl enable --now "$IP_TIMER" &&
+        systemctl is-enabled --quiet "$IP_TIMER" && systemctl is-active --quiet "$IP_TIMER" || {
+        err '续期定时器未就绪，已取消发布。'; return 1;
+    }
+    feed_activate https "$ip" "$port" "$live/fullchain.pem" "$live/privkey.pem" "$title" || return 1
+    pending=0
+    sha256sum "$live/fullchain.pem" > "$IP_CA/loaded.sha256" || warn '下次检查会重新加载证书。'
+    ok '已启用自动续期，每 6 小时检查一次。请持续开放 TCP 80 和订阅端口。'
+)
+
+ipcert_status() (
+    local unit
+    feed_owned || { warn '没有有效的在线订阅。'; return 1; }
+    [[ "$feed_scheme" == https ]] || { warn '当前是旧 HTTP 订阅，无证书。'; return 0; }
+    ok "订阅地址  $feed_host  TCP $feed_port"
+    openssl x509 -noout -in "$feed_cert" -issuer -dates || return 1
+    if ipcert_owned "$feed_host" "$feed_cert" "$feed_key"; then
+        unit=$IP_TIMER
+    elif [[ "$feed_cert" == /etc/letsencrypt/live/pnm-sub/fullchain.pem ]]; then
+        unit=pnm-cert-renew.timer
+    else
+        ok '使用自备证书，请通过原签发方式续期。'; return 0
+    fi
+    systemctl list-timers --no-pager "$unit"
+    systemctl is-enabled --quiet "$unit" && systemctl is-active --quiet "$unit" ||
+        { err '自动续期任务未启动，请核对定时器。'; return 1; }
+    ipcert_served && feed_probe && ok 'HTTPS 订阅与本机证书和文件一致。'
+)
+
+ipcert_offer() {
+    ok "默认开启 HTTPS 订阅，证书由 Let's Encrypt 签发。IP 地址将进入公开证书记录。"
+    warn '将安装 Nginx 和 Certbot，接受证书服务条款并自动续期。请开放 TCP 80 和订阅端口（默认 18443）。'
+    warn 'TCP 80 按此 IP 访问的请求将由证书验证站点处理。需保留原网站请选 L，随后用 7 → 2 自有证书。'
+    warn '链接和二维码包含全部受管节点的访问凭据，后续节点也会加入。请勿公开。'
+}
 
 feed_activate() (
     local scheme=$1 host=$2 port=$3 cert=$4 key=$5 group token tmp conf encoded
@@ -1941,10 +2419,19 @@ interactive_publish() {
     [[ "$(service_backend)" == systemd ]] || { err '在线发布需要 systemd 和 Nginx。'; return 1; }
     feed_has_nodes || { err '请先创建受管节点。'; return 1; }
     if feed_present; then feed_quick; return $?; fi
-    prompt_read '发布方式 [1 HTTPS，2 HTTP，0 取消]：' scheme || return 1
+    prompt_read '发布方式 [1 自动申请 IP 证书（默认），2 HTTP，3 自有 HTTPS 证书，0 取消]：' scheme || return 1
     case "$scheme" in
-        ''|1) scheme=https
-            prompt_read '已有有效证书的域名：' host && valid_sni "$host" || return 1
+        ''|1)
+            prompt_read '本机订阅 IPv4（回车自动检测公网地址）：' host || return 1
+            if [[ -n "$host" ]]; then
+                ipcert_valid_ip "$host" && [[ "$(ipcert_choose "$host")" == "$host" ]] || {
+                    err '请输入本机已分配或出口检测到的公网 IPv4。'; return 1;
+                }
+            fi
+            feed_quick "$host" '' explicit
+            return $? ;;
+        3) scheme=https
+            prompt_read '已有有效证书的域名或 IPv4：' host && { valid_sni "$host" || ipcert_valid_ip "$host"; } || return 1
             prompt_read '完整证书链文件绝对路径：' cert && prompt_read '证书私钥文件绝对路径：' key || return 1
             [[ -f "$cert" && -f "$key" && $cert =~ ^/[a-zA-Z0-9_./-]+$ && $key =~ ^/[a-zA-Z0-9_./-]+$ ]] &&
               openssl x509 -in "$cert" -checkend 0 -noout || { err '证书或路径无效。'; return 1; } ;;
@@ -1959,6 +2446,7 @@ interactive_publish() {
     valid_port "$port" && ! port_in_use "$port" || { err '端口无效或已占用。'; return 1; }
     warn '将发布全部受管节点（包括以后新增的节点），并重载 Nginx。首次安装 Nginx 可能启动默认的 80 端口站点。'
     prompt_read '确认发布请输入 PUBLISH：' answer && [[ $answer == PUBLISH ]] || return 0
+    qr_prepare
     feed_publish "$scheme" "$host" "$port" "$cert" "$key"
 }
 
@@ -1979,7 +2467,7 @@ feed_publish() {
 }
 
 # Keep first publication separate from the completed node transaction.
-# Never infer consent from node creation, a previous HTTP site, or an empty reply.
+# An existing site is never replaced during an upgrade or node change.
 feed_present() {
     local path
     for path in "$FEED_STATE" "$FEED_CONF" "$FEED_ROOT"; do
@@ -1994,7 +2482,8 @@ feed_has_nodes() {
 }
 
 feed_quick() (
-    local host=${1:-} port answer hint=${2:-} target='' title=''
+    local host=${1:-} port answer hint=${2:-} target='' title='' mode=${3:-ask} ip suppress_qr=0
+    qr_prepare
     if feed_present; then
         # Look up a missing title before taking the lock. Verify the site again
         # inside the lock, and never overwrite an existing or custom title.
@@ -2012,6 +2501,7 @@ feed_quick() (
             warn '未能更新订阅名，请检查 Nginx 后在 7 → 6 重试。'
         fi
         if ! feed_probe; then
+            suppress_qr=1
             warn '本机下载检查未通过。以下是已保存的地址，请在订阅管理 4 重新检查。'
         fi
         feed_urls
@@ -2019,32 +2509,39 @@ feed_quick() (
     fi
     feed_has_nodes || { warn '请先在主菜单 1 新增节点，旧节点的订阅保持不变。'; return 1; }
     [[ "$(service_backend)" == systemd ]] || { err '在线订阅需要 systemd。可用主菜单 7 → 1 导出文件。'; return 1; }
-    if [[ -z "$host" ]]; then
+    if [[ -z "$host" && "$mode" != explicit ]]; then
         host=$(jq -er '[.nodes[].server] | unique | select(length == 1) | .[0] | strings' "$META_FILE") || host=''
     fi
-    if [[ -z "$host" || "$host" == *:* ]] || ! valid_server "$host"; then
-        hint=''
-        prompt_read '请指定订阅用的服务器 IPv4 或域名（回车跳过）：' host || return 0
-        [[ -n "$host" ]] || return 0
-        valid_server "$host" && [[ "$host" != *:* ]] || { err '地址无效，未发布。'; return 1; }
+    [[ "$mode" != existing ]] || { warn '原订阅已发生变化，请按 9 核对后重新发布。'; return 1; }
+    ip=$(ipcert_choose "$host") || { err '无法确认公网 IPv4，已保留节点。请检查网络或在 7 → 2 使用自有证书。'; return 1; }
+    if [[ "$mode" == explicit && -n "$host" && "$ip" != "$host" ]]; then
+        err '检测到的公网地址与所选 IPv4 不一致，请重新选择。'; return 1
     fi
-    # Prefer the usual port, never take over an existing listener.
+    if [[ "$mode" == auto && "$ip" != "$host" ]]; then
+        warn '节点入口与证书 IP 不同，请核对订阅地址。'
+        mode=ask
+    fi
+    [[ "$host" == "$ip" ]] || hint=''
     for ((port=18443; port<18543; port++)); do
         if ! port_in_use "$port"; then break; fi
     done
-    ((port<18543)) || { err '没有空闲订阅端口，请从主菜单 7 → 2 指定其他端口。'; return 1; }
-    printf '\n首次开启 Clash Verge 和 v2rayN 在线订阅（HTTP，%s，TCP %s）\n' "$host" "$port"
-    warn '所有受管节点（含以后新增的节点）的密码将通过 HTTP 明文传输。持有链接即可下载，公网建议使用主菜单 7 → 2 设置 HTTPS。'
-    if command -v nginx >/dev/null; then
-        warn '将重载 Nginx，不更改防火墙或原有订阅。'
-    else
-        warn '将安装并启动 Nginx，可能同时启用默认的 80 端口站点。不更改防火墙。'
+    ((port<18543)) || { err '未找到空闲订阅端口。'; return 1; }
+    if [[ "$mode" == explicit ]]; then
+        local custom
+        prompt_read "订阅端口 [$port]：" custom || return 1
+        port=${custom:-$port}
+        valid_port "$port" && ! port_in_use "$port" || { err '端口无效或已占用。'; return 1; }
     fi
-    prompt_read '确认开启 HTTP 订阅？输入 y 开启，以后自动更新（回车跳过）：' answer || answer=''
-    case "${answer,,}" in
-        y|yes) feed_publish http "$host" "$port" - - "$hint" ;;
-        *) ok '未开启在线订阅。随时可在主菜单按 9 生成链接。' ;;
-    esac
+    ok "HTTPS 订阅使用 $ip，TCP $port。"
+    if [[ "$mode" != auto ]]; then
+        ipcert_offer
+        prompt_read '确认申请 IP 证书并开启 HTTPS 订阅？[Y/n]：' answer || return 0
+        case "${answer,,}" in ''|y|yes) ;; *) ok '已取消发布。'; return 0 ;; esac
+    fi
+    ipcert_activate "$ip" "$port" "$hint" || {
+        err '未能开启 HTTPS 订阅，没有改用 HTTP。可在主菜单 11 使用单节点二维码。'
+        return 1
+    }
 )
 
 # On an interactive install/upgrade, include previously created managed nodes.
@@ -2052,6 +2549,10 @@ feed_quick() (
 feed_on_install() {
     [[ -t 0 && "${BASH_SOURCE[0]}" != "$MANAGER_PATH" ]] || return 0
     command -v jq >/dev/null && feed_has_nodes || return 0
+    if ! feed_present; then
+        ok '检测到既有节点，升级时不会自动公开。按 9 可生成 HTTPS 订阅。'
+        return 0
+    fi
     feed_quick || warn '原节点已保留。可在主菜单按 9 重试订阅。'
 }
 
@@ -2059,10 +2560,10 @@ subscription_menu() {
     local choice answer
     ensure_dependencies || return 1
     while true; do
-        printf '\n%s\n' '订阅管理' '1) 导出本地快照（不联网）' '2) 自定义在线订阅（域名 / HTTPS / 端口）' \
+        printf '\n%s\n' '订阅管理' '1) 导出本地快照（不联网）' '2) 在线订阅（自动 IP 证书 / 自有证书 / HTTP）' \
             '3) 查看或快速生成 Clash Verge / v2rayN 订阅' '4) 重新生成并检查在线订阅' '5) 关闭发布 / 撤销链接' \
-            '6) Clash Verge 订阅卡片改名（自动识别 / 自定义）' '0) 返回'
-        prompt_read '请选择 [0–6]：' choice || return 0
+            '6) Clash Verge 订阅卡片改名（自动识别 / 自定义）' '7) HTTPS 证书与续期状态' '0) 返回'
+        prompt_read '请选择 [0–7]：' choice || return 0
         case "$choice" in
             1) feed_export || warn '导出失败。' ;;
             2) interactive_publish || warn '发布未完成。' ;;
@@ -2071,6 +2572,7 @@ subscription_menu() {
             5) prompt_read '确认关闭请输入 OFF（重开会生成新地址）：' answer || return 0
                if [[ $answer == OFF ]]; then feed_disable || warn '关闭未完成。'; fi ;;
             6) interactive_feed_title || warn '订阅改名未完成。' ;;
+            7) ipcert_status || warn '未通过 HTTPS 订阅检查。' ;;
             0) return 0 ;;
             *) warn '请输入菜单中的编号。' ;;
         esac
@@ -3078,6 +3580,8 @@ interactive_show_link() (
         err '选择期间节点配置已变化，请重新选择。'; return 1
     fi
     printf '\n复制下方完整链接（含凭据，请勿公开）：\n%s\n\n' "$links"
+    qr_prepare
+    qr_nodes <<<"$links" || warn '可复制上方链接手动导入。'
 )
 
 interactive_port() {
@@ -3271,6 +3775,9 @@ uninstall_empty_kernel() {
 
 uninstall_preflight() {
     uninstall_locations || return 1
+    if [[ -e "$IP_CA/cleanup" || -e "$IP_UNIT.timer" || -e "$IP_UNIT.service" ]]; then
+        err '本工具续期任务仍在，请先用 7 → 5 关闭并清理订阅。'; return 1
+    fi
     if [[ -e "$FEED_STATE" || -e "$FEED_CONF" ]]; then err '请先在订阅管理中关闭在线发布。'; return 1; fi
     local file self config metadata count fragment overrides backend load_state
     for file in "$MANAGER_PATH" "$SHORTCUT_PATH" "$CONFIG_FILE" "$META_FILE" "$TRAFFIC_FILE" \
@@ -3444,9 +3951,9 @@ main_menu() {
     while true; do
         printf '\n========== 独立节点管理 v%s ==========\n' "$MANAGER_VERSION"
         printf '%s\n' \
-          '1) 新增节点（按 IP 自动命名，完成后显示订阅）' \
+          '1) 新增节点（自动命名 / 默认 HTTPS 订阅 / 小火箭二维码）' \
           '2) 查看全部节点' \
-          '3) 导出单个节点链接（直连 / 中转）' \
+          '3) 导出单个节点链接和二维码（直连 / 中转）' \
           '4) 节点管理（改名 / IP 识别 / 中转）' \
           '5) 流量管理' \
           '6) 服务与工具（含 DNS 检测 / 修复）' \
@@ -3454,8 +3961,9 @@ main_menu() {
           '8) 快速创建 VLESS + Hysteria2 + SOCKS5' \
           '9) 查看或生成 Clash Verge 和 v2rayN 订阅' \
           '10) 分配出口 IP（按节点切换 / 检测公网 IPv4 / 恢复默认）' \
+          '11) 小火箭扫码（单节点 / 全部节点逐条 / HTTPS 订阅）' \
           '0) 退出'
-        prompt_read '请选择 [0–10]：' option || return 0
+        prompt_read '请选择 [0–11]：' option || return 0
         case "$option" in
             1) add_node_menu ;;
             2) ensure_dependencies && list_nodes || warn '无法读取节点列表。' ;;
@@ -3466,6 +3974,7 @@ main_menu() {
             7) subscription_menu ;;
             8) interactive_add triple || warn '本次操作未完成。' ;;
             9) ensure_dependencies && feed_quick ;;
+            11) qr_menu || warn '二维码未完整显示。' ;;
             10) interactive_egress || warn '出口设置未完成，请检查上方提示。' ;;
             0) return 0 ;;
             *) warn '请输入菜单中的编号。' ;;
@@ -3483,6 +3992,8 @@ main() {
               '新增节点回车按公网 IP 自动命名，Country.is 仅接收查询 IP。4 → 4 手动修改，4 → 5 预览后重新识别。' \
               '在线订阅首次导入 Clash Verge 时按 IP 显示国旗和名称，7 → 6 可改名，订阅链接不变。' \
               '4 → 6 添加中转，7 查看，8 删除，9 切换直连显示。中转机的端口转发需自行配置。' \
+              'Debian / Ubuntu 首次创建默认申请公网 IPv4 证书，TCP 80 用于验证和续期。按 L 仅保留本地节点。' \
+              '9 查看 HTTPS 订阅，7 → 7 查续期状态，11 查看小火箭单节点码或订阅码。' \
               '主菜单 10 按节点绑定本机 IPv4，0 解除绑定。直连和中转共用出口，绑定后仅转发 IPv4 目标。' \
               '安装时缺少 curl 会自动补装。新增节点前检查 DNS。6 → 7 单独检测，确认后修复，失败回退。' \
               '首次安装默认校验并安装 sing-box 1.14.9，设置 PROXY_SINGBOX_VERSION 可指定其他带发布摘要的版本。' \
@@ -3491,7 +4002,7 @@ main() {
               '流量管理：systemd + nftables；累计上传＋下载，手动清零；1GB=1000000000字节。' \
               '本地入口 menu；内部服务参数 --quota-restore / --quota-daemon。'
             return 0 ;;
-        ''|--quota-restore|--quota-daemon) ;;
+        ''|--quota-restore|--quota-daemon|--renew-ip-cert) ;;
         *) err '未知参数，使用 --help 查看用法。'; return 1 ;;
     esac
     [[ "$(uname -s)" == Linux ]] || { err '本脚本用于 Linux 服务器。'; return 1; }
@@ -3500,6 +4011,7 @@ main() {
         SB_BIN=$(command -v sing-box)
     fi
     case "${1:-}" in
+        --renew-ip-cert) ipcert_renew; return $? ;;
         --quota-restore) quota_restore; return $? ;;
         --quota-daemon) quota_daemon; return $? ;;
     esac
